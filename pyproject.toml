@@ -1,21 +1,14 @@
 [project]
-name = "comfyui-simpleh3chain"
-version = "1.1.0"
-description = "Simple H3 Chain: MiniMax H3 scene chains in ComfyUI. Plan, continuity between clips, Clip Bin, Previous Clip, Ultimate Upscale and learned latent upscale; works with Director Chat for prompts, Continue, Auto and Review."
+name = "comfyui-simplemagi2chain"
+description = "Disk-backed recursive multi-shot scene chaining, lossless binary Masked AV continuation, and Clip Bin for MAGI-2 (ComfyUI-MAGI2-Mamad)."
+version = "0.1.0"
 license = { file = "LICENSE" }
-requires-python = ">=3.10"
-dependencies = []
-classifiers = [
-    "Operating System :: OS Independent",
-    "Programming Language :: Python :: 3",
-]
+dependencies = ["safetensors"]
 
 [project.urls]
-Repository = "https://github.com/elgalardi/ComfyUI-SimpleH3Chain"
-Documentation = "https://github.com/elgalardi/ComfyUI-SimpleH3Chain#readme"
-"Bug Tracker" = "https://github.com/elgalardi/ComfyUI-SimpleH3Chain/issues"
+Repository = "https://github.com/pineambassador/ComfyUI-SimpleMagi2Chain"
 
 [tool.comfy]
-PublisherId = "elgalardi"
-DisplayName = "Simple H3 Chain"
-requires-comfyui = ">=0.38.0"
+PublisherId = "pineambassador"
+DisplayName = "ComfyUI-SimpleMagi2Chain"
+Icon = ""

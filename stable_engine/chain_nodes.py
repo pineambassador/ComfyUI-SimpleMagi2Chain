@@ -1,4774 +1,1037 @@
-"""Disk-backed recursive clip chains specialized for MiniMax H3.
-
-The visible graph contains one H3 sampling body.  Chain Start and Chain End
-recursively clone that body with ComfyUI's GraphBuilder, carrying only the
-previous clip's context tail and compact AV latent into the next iteration.
-Each iteration is persisted before recursion, so a long chain can resume from
-the first unfinished clip instead of starting over.
-
-The recursive graph traversal is adapted from Ethanfel's SxCP loop nodes in
-ComfyUI-Prompt-Builder, using the same ComfyUI expansion pattern with a single,
-typed MiniMax chain state rather than arbitrary carry sockets.
-"""
+"""Focused MAGI-2 scene chaining nodes for ComfyUI (designed for ComfyUI-MAGI2-Mamad)."""
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
-import logging
 import math
 import os
 import re
-import secrets
 import shutil
-import subprocess
-import time
+import threading
 import uuid
-import wave
-from collections.abc import Mapping
-from fractions import Fraction
-from typing import Any
+from datetime import datetime
 
+import comfy.sd
+import comfy.utils
 import folder_paths
+import torch
+import torch.nn.functional as F
+from safetensors import safe_open
 
-try:
-    import av
-except ImportError:  # ComfyUI normally ships PyAV.
-    av = None
-
-try:
-    import torch
-except ImportError:  # ComfyUI always ships torch; keeps local imports clear.
-    torch = None
-
-try:
-    from PIL import Image, PngImagePlugin
-except ImportError:  # Pillow ships with ComfyUI.
-    Image = PngImagePlugin = None
-
-try:
-    from safetensors.torch import load_file as _st_load, save_file as _st_save
-except ImportError:
-    _st_load = _st_save = None
-
-try:
-    from comfy_execution.graph_utils import GraphBuilder, ExecutionBlocker, is_link
-except ImportError:
-    GraphBuilder = None
-    ExecutionBlocker = None
-
-    def is_link(value):
-        return isinstance(value, list) and len(value) == 2
-
-try:
-    from aiohttp import web
-    from server import PromptServer
-except ImportError:
-    web = None
-    PromptServer = None
-
-from .nodes import (
-    MiniMaxH3MotionContext,
-    _prepare_native_guide_conditioning,
-    _resize,
-    _streams_from_latent,
+from .frame_gate import SimpleMagi2FrameGate
+from .masked_context import (
+    MAGI2_CONTEXT_LENGTHS,
+    STILL_FRAMES,
+    apply_masked_av_continuation,
+    compose_previous_av_context,
+    composed_memory_start,
+    latent_steps_for_frames,
 )
+from .stable_engine import chain_nodes as _chain
+from .stable_engine import nodes as _context
 
 
-_LOG = logging.getLogger("minimax_h3_context_loop.chain")
-
-FPS = 24
-PLAN_VERSION = 2
-MAX_SHOTS = 128
-MAX_SEED = 0xFFFFFFFFFFFFFFFF
-MAX_H3_FRAMES = 3592  # largest 17k+5 value accepted by H3's 3600-frame socket
-# 11 is a Simple H3 hybrid midpoint. H3's video VAE has no native 11-frame
-# temporal run, so the Simple Context node represents it as eleven consecutive
-# frame guides while preserving the same head-overlap/trim contract.
-H3_CONTEXT_LENGTHS = (1, 5, 11, 22, 39)
-AUDIO_MODES = (
-    "source_track",
-    "generated_audio",
-    "source_plus_timeline",
-    "source_intro_generated",
-)
-
-PLAN_TYPE = "H3_CHAIN_PLAN"
-STATE_TYPE = "H3_CHAIN_STATE"
-FLOW_TYPE = "H3_CHAIN_FLOW"
-SEGMENT_TYPE = "H3_CHAIN_SEGMENT"
-MANIFEST_TYPE = "H3_CHAIN_MANIFEST"
-EXTERNAL_CONTEXT_TYPE = "H3_CHAIN_EXTERNAL_CONTEXT"
-
-_PENDING_REVIEWS: dict[str, dict[str, Any]] = {}
-_PENDING_FINAL_REVIEW_PREVIEWS: dict[
-    tuple[str, str], dict[str, Any]
-] = {}
-
-
-def _canonical_json(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True,
-                      separators=(",", ":"))
-
-
-def _fingerprint(value: Any) -> str:
-    return hashlib.sha256(_canonical_json(value).encode("utf-8")).hexdigest()
-
-
-def _safe_name(value: str, fallback: str = "chain") -> str:
-    path = str(value or '').replace('\\', '/').strip().strip('/')
-    if '/' in path:
-        # a folder inside ComfyUI's output, with sub-folders (as the Clip Bin names them)
-        parts = [re.sub(r"[^A-Za-z0-9 ._-]+", "_", part).strip(" .")[:96] for part in path.split('/')]
-        parts = [part for part in parts if part]
-        if parts:
-            return '/'.join(parts[:8])
-    text = re.sub(r"[^A-Za-z0-9._-]+", "_", str(value or "").strip())
-    text = text.strip("._-")
-    return (text or fallback)[:96]
-
-
-def _prompt_text(value: Any, label: str) -> str:
-    """Normalize a prompt string or a human-editable JSON array of lines."""
-    if isinstance(value, list):
-        if not all(isinstance(line, str) for line in value):
-            raise ValueError("%s line arrays may contain only strings." % label)
-        return "\n".join(value).strip()
-    return str(value or "").strip()
-
-
-def _h3_frame_length_at_least(requested: int) -> int:
-    """Return the first valid 17k+5 H3 length at or above a frame count."""
-    requested = max(5, int(requested))
-    length = requested + (5 - requested % 17) % 17
-    if length > MAX_H3_FRAMES:
-        raise ValueError(
-            "H3 requires at least %d frames after context compensation; the largest "
-            "valid 17k+5 length is %d frames." % (requested, MAX_H3_FRAMES))
-    return length
-
-
-def _h3_frame_length(seconds: float) -> int:
-    """Round a duration up to H3's valid 17k+5 frame grid."""
-    seconds = float(seconds)
-    if not math.isfinite(seconds) or seconds <= 0:
-        raise ValueError("H3 shot duration must be a finite positive number.")
-    # Subtract a tiny tolerance so an exactly frame-aligned decimal does not
-    # jump a frame because of binary floating-point representation.
-    requested = max(5, int(math.ceil(seconds * FPS - 1e-9)))
-    # Prefer the lengths that are also multiples of 3 (39, 90, 141, 192, 243, 294, 345): one video frame is
-    # 5/3 of an audio step, so only these put the end of a clip, and the context carried from it, exactly on
-    # the audio grid; off-grid lengths let the carried sound drift and build up clip after clip.
-    aligned = [n for n in range(39, MAX_H3_FRAMES + 1, 51)]
-    if aligned and requested <= aligned[-1]:
-        return min(aligned, key=lambda n: (abs(n - requested), -n))
-    try:
-        return _h3_frame_length_at_least(requested)
-    except ValueError:
-        raise ValueError(
-            "H3 shot duration %.6fs rounds to %d frames; the largest valid "
-            "17k+5 length is %d frames (%.6fs)." %
-            (seconds, requested + (5 - requested % 17) % 17,
-             MAX_H3_FRAMES, MAX_H3_FRAMES / float(FPS)))
-
-
-def _validate_h3_length(length: Any, label: str) -> int:
-    length = int(length)
-    if length < 5 or length > MAX_H3_FRAMES or length % 17 != 5:
-        raise ValueError(
-            "%s must be an H3-valid frame length between 5 and %d "
-            "with length %% 17 == 5; got %d." %
-            (label, MAX_H3_FRAMES, length))
-    return length
-
-
-def _parse_scene_range(value: Any, total: int,
-                       fallback_start: int) -> tuple[int, int]:
-    """Parse one inclusive, contiguous scene selection.
-
-    Disjoint selections are deliberately rejected: every H3 scene depends on
-    its immediate predecessor, so skipping a scene inside a render selection
-    would either break continuity or silently reuse an invalid checkpoint.
-    """
-    total = int(total)
-    fallback_start = int(fallback_start)
-    text = str(value or "").strip()
-    if not text:
-        start, end = fallback_start, total
-    else:
-        compact = re.sub(r"\s+", "", text)
-        if "," in compact:
-            raise ValueError(
-                "scene_range supports one contiguous inclusive range only, "
-                "such as '3' or '3:8'. Comma selections are not safe for a "
-                "seamless chain.")
-        match = re.fullmatch(r"(\d+)(?::(\d+))?", compact)
-        if match is None:
-            raise ValueError(
-                "scene_range must be blank, one scene like '3', or one "
-                "inclusive range like '3:8'.")
-        start = int(match.group(1))
-        end = int(match.group(2) or start)
-    if start < 1 or start > total:
-        raise ValueError("scene_range start must be between 1 and %d." % total)
-    if end < start:
-        raise ValueError("scene_range end must be greater than or equal to start.")
-    if end > total:
-        raise ValueError("scene_range end must be between %d and %d." %
-                         (start, total))
-    return start, end
-
-
-def _derived_seed(base_seed: int, index: int, shot_id: str) -> int:
-    payload = "%d:%d:%s" % (int(base_seed), int(index), shot_id)
-    return int.from_bytes(hashlib.sha256(payload.encode("utf-8")).digest()[:8],
-                          "big")
-
-
-def _history_contract(plan: dict[str, Any], through_index: int) -> dict[str, Any]:
-    shots = []
-    for shot in plan["shots"][:int(through_index)]:
-        shots.append({
-            "id": shot["id"],
-            "prompt_hash": shot.get("history_prompt_hash", shot["prompt_hash"]),
-            "seed": shot["seed"],
-            "steps": shot["steps"],
-            "raw_frames": shot["raw_frames"],
-            "delivered_frames": shot["delivered_frames"],
-            "generation_start_frame": shot["generation_start_frame"],
-        })
-    return {
-        "version": PLAN_VERSION,
-        "compatibility": plan["compatibility"],
-        "shots": shots,
-    }
-
-
-def _history_hash(plan: dict[str, Any], through_index: int) -> str:
-    return _fingerprint(_history_contract(plan, through_index))
-
-
-def _audio_fingerprint(audio: dict[str, Any]) -> str:
-    if torch is None:
-        raise RuntimeError("Source-audio checkpoint validation requires torch.")
-    waveform = audio["waveform"].detach().cpu().contiguous()
-    digest = hashlib.sha256()
-    digest.update(str(int(audio["sample_rate"])).encode("ascii"))
-    digest.update(str(tuple(int(part) for part in waveform.shape)).encode("ascii"))
-    digest.update(str(waveform.dtype).encode("ascii"))
-    digest.update(memoryview(waveform.numpy()).cast("B"))
-    return digest.hexdigest()
-
-
-def _tensor_fingerprint(value: Any) -> str:
-    """Hash a tensor without materializing one giant Python bytes object."""
-    if torch is None or not torch.is_tensor(value):
-        raise ValueError("H3 external video fingerprinting requires a tensor.")
-    digest = hashlib.sha256()
-    digest.update(str(tuple(int(part) for part in value.shape)).encode("ascii"))
-    digest.update(str(value.dtype).encode("ascii"))
-    chunks = value.detach().split(8, dim=0) if value.ndim else (value.detach(),)
-    for chunk in chunks:
-        cpu = chunk.to(device="cpu").contiguous()
-        digest.update(memoryview(cpu.numpy()).cast("B"))
-    return digest.hexdigest()
-
-
-def _validate_audio(audio: Mapping[str, Any], label: str,
-                    expected_frames: int | None = None) -> tuple[Any, int]:
-    if torch is None:
-        raise RuntimeError("H3 chain audio validation requires torch.")
-    if not isinstance(audio, Mapping) or "waveform" not in audio:
-        raise ValueError("%s must be a ComfyUI AUDIO value." % label)
-    waveform = audio["waveform"]
-    if not torch.is_tensor(waveform) or waveform.ndim not in (1, 2, 3):
-        raise ValueError(
-            "%s waveform must be a 1D, 2D, or 3D tensor; got %r." %
-            (label, getattr(waveform, "shape", None)))
-    sample_rate = int(audio.get("sample_rate", 0))
-    if sample_rate <= 0:
-        raise ValueError("%s sample rate must be positive." % label)
-    samples = int(waveform.shape[-1])
-    if samples < 1:
-        raise ValueError("%s waveform is empty." % label)
-    if expected_frames is not None:
-        expected = int(round(int(expected_frames) / float(FPS) * sample_rate))
-        if samples != expected:
-            raise ValueError(
-                "%s contains %d samples at %d Hz; expected exactly %d samples "
-                "for %d delivered frames at %d fps. Wire decoded audio through "
-                "MiniMax H3 Contex Loop Trim with match_tail enabled." %
-                (label, samples, sample_rate, expected, int(expected_frames), FPS))
-    return waveform, sample_rate
-
-
-def _audio_is_silent(waveform: Any) -> bool:
-    if torch is None:
+class _AnyType(str):
+    def __ne__(self, __value: object) -> bool:
         return False
-    return float(waveform.detach().abs().max().item()) <= 1e-6
 
 
-def _pad_audio_to_samples(audio: dict[str, Any], samples: int,
-                          label: str) -> dict[str, Any]:
-    waveform, sample_rate = _validate_audio(audio, label)
-    target = int(samples)
-    current = int(waveform.shape[-1])
-    if current >= target:
-        return {"waveform": waveform[..., :target], "sample_rate": sample_rate}
-    shape = list(waveform.shape)
-    shape[-1] = target - current
-    padding = torch.zeros(shape, dtype=waveform.dtype, device=waveform.device)
-    return {
-        "waveform": torch.cat((waveform, padding), dim=-1),
-        "sample_rate": sample_rate,
-    }
+ANY_MODEL = _AnyType("*")
 
 
-def _audio_waveform_3d(audio: dict[str, Any], label: str) -> tuple[Any, int]:
-    """Return the first Comfy audio batch as [1, channels, samples]."""
-    waveform, sample_rate = _validate_audio(audio, label)
-    if waveform.ndim == 1:
-        waveform = waveform.unsqueeze(0).unsqueeze(0)
-    elif waveform.ndim == 2:
-        waveform = waveform.unsqueeze(0)
-    else:
-        waveform = waveform[:1]
-    channels = int(waveform.shape[1])
-    if channels not in (1, 2):
-        raise ValueError("%s must be mono or stereo; got %d channels." %
-                         (label, channels))
-    return waveform, sample_rate
-
-
-def _resample_audio_exact(audio: dict[str, Any], sample_rate: int,
-                          samples: int, channels: int,
-                          label: str) -> dict[str, Any]:
-    """Resample/channel-match audio to one exact frame-locked tensor."""
-    waveform, source_rate = _audio_waveform_3d(audio, label)
-    sample_rate = int(sample_rate)
-    samples = int(samples)
-    channels = int(channels)
-    if sample_rate <= 0 or samples < 1 or channels not in (1, 2):
-        raise ValueError("Invalid target audio format for %s." % label)
-    waveform = waveform.to(dtype=torch.float32)
-    if int(waveform.shape[1]) != channels:
-        if int(waveform.shape[1]) == 1 and channels == 2:
-            waveform = waveform.expand(-1, 2, -1)
-        elif int(waveform.shape[1]) == 2 and channels == 1:
-            waveform = waveform.mean(dim=1, keepdim=True)
-    current = int(waveform.shape[-1])
-    rate_adjusted = int(round(current * sample_rate / float(source_rate)))
-    if source_rate != sample_rate and rate_adjusted > 0:
-        waveform = torch.nn.functional.interpolate(
-            waveform.reshape(-1, 1, current), size=rate_adjusted,
-            mode="linear", align_corners=False).reshape(
-                1, channels, rate_adjusted)
-    current = int(waveform.shape[-1])
-    if current < samples:
-        padding = torch.zeros(
-            (1, channels, samples - current), dtype=waveform.dtype,
-            device=waveform.device)
-        waveform = torch.cat((waveform, padding), dim=-1)
-    else:
-        waveform = waveform[..., :samples]
-    return {
-        "waveform": waveform.detach().cpu().contiguous(),
-        "sample_rate": sample_rate,
-    }
-
-
-def _resample_audio_tail_exact(audio: dict[str, Any], sample_rate: int,
-                               samples: int, channels: int,
-                               label: str) -> dict[str, Any]:
-    """Resample and end-align an exact tail, left-padding when necessary."""
-    waveform, source_rate = _audio_waveform_3d(audio, label)
-    sample_rate = int(sample_rate)
-    samples = int(samples)
-    channels = int(channels)
-    if sample_rate <= 0 or samples < 1 or channels not in (1, 2):
-        raise ValueError("Invalid target audio tail format for %s." % label)
-    waveform = waveform.to(dtype=torch.float32)
-    if int(waveform.shape[1]) != channels:
-        if int(waveform.shape[1]) == 1 and channels == 2:
-            waveform = waveform.expand(-1, 2, -1)
-        elif int(waveform.shape[1]) == 2 and channels == 1:
-            waveform = waveform.mean(dim=1, keepdim=True)
-    current = int(waveform.shape[-1])
-    rate_adjusted = int(round(current * sample_rate / float(source_rate)))
-    if source_rate != sample_rate and rate_adjusted > 0:
-        waveform = torch.nn.functional.interpolate(
-            waveform.reshape(-1, 1, current), size=rate_adjusted,
-            mode="linear", align_corners=False).reshape(
-                1, channels, rate_adjusted)
-    current = int(waveform.shape[-1])
-    if current < samples:
-        padding = torch.zeros(
-            (1, channels, samples - current), dtype=waveform.dtype,
-            device=waveform.device)
-        waveform = torch.cat((padding, waveform), dim=-1)
-    else:
-        waveform = waveform[..., current - samples:]
-    return {
-        "waveform": waveform.detach().cpu().contiguous(),
-        "sample_rate": sample_rate,
-    }
-
-
-def _validate_source_audio_hash(compatibility: dict[str, Any],
-                                source_audio: dict[str, Any] | None,
-                                usage: str) -> None:
-    if source_audio is None:
-        raise ValueError("%s requires source_audio." % usage)
-    _validate_audio(source_audio, "%s source audio" % usage)
-    expected = str(compatibility.get("source_audio_hash") or "")
-    if not expected or expected == "none":
-        raise ValueError("%s has no source-audio fingerprint to validate." % usage)
-    actual = _audio_fingerprint(source_audio)
-    if actual != expected:
-        raise ValueError(
-            "%s received a different source waveform than H3 Chain Loop Start. "
-            "Wire the same AUDIO value to Start, Current Shot, and Assemble." % usage)
-
-
-def _external_context_contract(external_context: dict[str, Any]) -> dict[str, Any]:
-    frames = external_context.get("context_frames")
-    audio = external_context.get("context_audio")
-    return {
-        "version": int(external_context.get("version", 0)),
-        "base_plan_hash": str(external_context.get("base_plan_hash") or ""),
-        "context_frames": int(getattr(frames, "shape", (0,))[0]),
-        "context_frames_sha256": _tensor_fingerprint(frames),
-        "context_audio_sha256": (
-            _audio_fingerprint(audio) if isinstance(audio, dict) else "none"),
-    }
-
-
-def _plan_with_external_context(
-    plan: dict[str, Any],
-    external_context: dict[str, Any] | None,
-) -> dict[str, Any]:
-    """Make scene 1 a real continuation from an imported video tail."""
-    if external_context is None:
-        return plan
-    if not isinstance(external_context, dict):
-        raise ValueError(
-            "H3 Chain Loop Start external_context must come from MiniMax H3 "
-            "Existing Video Context.")
-    expected_base = str(plan.get("base_plan_hash") or plan["plan_hash"])
-    if str(external_context.get("base_plan_hash") or "") != expected_base:
-        raise ValueError(
-            "H3 existing-video context was prepared for a different Chain Plan. "
-            "Reconnect the current Plan to the adapter and queue again.")
-    contract = _external_context_contract(external_context)
-    context_hash = _fingerprint(contract)
-    if context_hash != str(external_context.get("context_hash") or ""):
-        raise ValueError(
-            "H3 existing-video context changed after it was prepared; refusing "
-            "to use an unverifiable video tail.")
-
-    span = int(contract["context_frames"])
-    configured = int(plan["compatibility"]["context_length"])
-    if span != configured:
-        raise ValueError(
-            "H3 existing-video context contains %d frames; this plan requires "
-            "exactly %d." % (span, configured))
-
-    prepared = dict(plan)
-    prepared["base_plan_hash"] = expected_base
-    prepared["shots"] = [dict(shot) for shot in plan["shots"]]
-    prepared["compatibility"] = dict(plan["compatibility"])
-    prepared["compatibility"].update({
-        "external_context_hash": context_hash,
-        "external_context_frames": span,
-    })
-    prelude = external_context.get("prelude")
-    prepared["prelude"] = (_json_document(prelude)
-                           if isinstance(prelude, dict) else None)
-
-    stitched_frames = 0
-    anchor_mode = prepared["compatibility"]["anchor_mode"]
-    for offset, shot in enumerate(prepared["shots"]):
-        raw_frames = int(shot["raw_frames"])
-        duration_based = bool(shot.get("duration_based", False))
-        duration_compensated = bool(
-            shot.get("duration_compensated", duration_based)
+def _latent_fits(previous, latent) -> bool:
+    """A saved MAGI-2 clip latent can continue directly only into a scene of identical spatial layout."""
+    try:
+        before = _context._streams_from_latent(previous)
+        now = _context._streams_from_latent(latent)
+        video_ok = (
+            before[0].dim() == now[0].dim()
+            and before[0].shape[1] == now[0].shape[1]
+            and tuple(before[0].shape[3:]) == tuple(now[0].shape[3:])
         )
-        requested_delivered = int(
-            shot.get("requested_delivered_frames", raw_frames)
-        )
-        if offset == 0:
-            if anchor_mode == "head":
-                if duration_compensated:
-                    raw_frames = _h3_frame_length_at_least(
-                        requested_delivered + span
-                    )
-                    shot["raw_frames"] = raw_frames
-                    delivered_frames = requested_delivered
-                elif raw_frames <= span:
-                    raise ValueError(
-                        "H3 scene 1 has %d raw frames, not enough for the "
-                        "%d-frame imported-video overlap." % (raw_frames, span))
-                else:
-                    delivered_frames = raw_frames - span
-                generation_start = -span
-            else:
-                generation_start = 0
-                delivered_frames = raw_frames
-            shot["external_context_frames"] = span
-        elif anchor_mode == "head":
-            generation_start = stitched_frames - configured
-            delivered_frames = (
-                requested_delivered if duration_compensated
-                else raw_frames - configured
-            )
-        else:
-            generation_start = stitched_frames
-            delivered_frames = raw_frames
-        shot["generation_start_frame"] = generation_start
-        shot["delivered_frames"] = delivered_frames
-        # Scene 1's negative pre-roll comes from the imported video/audio, not
-        # from the extension soundtrack. Current Shot builds that composite
-        # explicitly and begins the new source track at frame zero.
-        shot["audio_start_seconds"] = max(0, generation_start) / float(FPS)
-        shot["audio_duration_seconds"] = raw_frames / float(FPS)
-        stitched_frames += delivered_frames
-
-    for shot in prepared["shots"][:-1]:
-        if int(shot["delivered_frames"]) < configured:
-            raise ValueError(
-                "Shot %d (%s) delivers only %d frames, but the next clip "
-                "requires %d context frames." %
-                (shot["index"], shot["id"], shot["delivered_frames"],
-                 configured))
-
-    prepared["total_delivered_frames"] = stitched_frames
-    prepared["plan_hash"] = _fingerprint({
-        "base_plan_hash": expected_base,
-        "external_context_hash": context_hash,
-    })
-    cfg = prepared["compatibility"]
-    prepared["summary"] = (
-        "%d clips; %d delivered frames (%.3fs) at %dx%d; context=%d; "
-        "audio=%s; imported video; run=%s" %
-        (len(prepared["shots"]), stitched_frames,
-         stitched_frames / float(FPS), cfg["width"], cfg["height"],
-         configured, cfg["audio_mode"], prepared["run_name"]))
-    return prepared
-
-
-def _plan_with_source_audio(
-    plan: dict[str, Any],
-    source_audio: Mapping[str, Any] | None,
-) -> dict[str, Any]:
-    source_has_no_audio = bool(
-        isinstance(source_audio, Mapping)
-        and source_audio.get("_vhs_no_audio", False)
-    )
-    if source_has_no_audio:
-        # VHS represents an audio-less video with a one-sample marker so newer
-        # ComfyUI graph inspection can safely traverse the AUDIO output. Treat
-        # it as truly absent here: H3 should synthesize audio from frame zero,
-        # not reserve an artificial silent intro or require a source track.
-        plan = dict(plan)
-        plan["compatibility"] = dict(plan["compatibility"])
-        plan["compatibility"]["audio_mode"] = "generated_audio"
-        source_audio = None
-    mode = plan["compatibility"]["audio_mode"]
-    if mode in ("source_track", "source_plus_timeline", "source_intro_generated"):
-        if source_audio is None:
-            raise ValueError("H3 chain audio mode %s requires source_audio on "
-                             "Loop Start." % mode)
-        waveform, sample_rate = _validate_audio(
-            source_audio, "H3 Chain Loop Start source audio")
-        required_samples = int(round(
-            int(plan["total_delivered_frames"]) / float(FPS) * sample_rate))
-        silent_padding = False
-        if (mode != "source_intro_generated"
-                and int(waveform.shape[-1]) < required_samples):
-            if _audio_is_silent(waveform):
-                silent_padding = True
-            else:
-                raise ValueError(
-                    "H3 Chain Loop Start source audio is too short: it contains %d "
-                    "samples at %d Hz, but this plan requires at least %d samples "
-                    "for %d delivered frames. Only silent placeholder audio is "
-                    "automatically padded." %
-                    (int(waveform.shape[-1]), sample_rate, required_samples,
-                     int(plan["total_delivered_frames"])))
-        source_hash = _audio_fingerprint(source_audio)
-    else:
-        source_hash = "none"
-        silent_padding = False
-    prepared = dict(plan)
-    prepared["base_plan_hash"] = str(
-        plan.get("base_plan_hash") or plan["plan_hash"])
-    prepared["compatibility"] = dict(plan["compatibility"])
-    prepared["compatibility"]["source_audio_hash"] = source_hash
-    prepared["compatibility"]["source_audio_silent_padding"] = silent_padding
-    if mode == "source_intro_generated":
-        available_seconds = int(waveform.shape[-1]) / float(sample_rate)
-        first_scene_seconds = (
-            float(plan["shots"][0].get(
-                "audio_duration_seconds",
-                int(plan["shots"][0]["raw_frames"]) / float(FPS),
-            ))
-            if plan.get("shots") else available_seconds
-        )
-        planned_intro_seconds = max(0.1, first_scene_seconds - 2.0)
-        intro_seconds = min(
-            planned_intro_seconds,
-            available_seconds,
-        )
-        prepared["compatibility"]["source_audio_intro_seconds"] = intro_seconds
-        prepared["compatibility"]["source_audio_intro_target_seconds"] = (
-            planned_intro_seconds
-        )
-    if plan["compatibility"].get("external_context_hash"):
-        prepared["plan_hash"] = _fingerprint({
-            "prepared_plan_hash": plan["plan_hash"],
-            "source_audio_hash": source_hash,
-        })
-    else:
-        # Preserve the exact pre-v0.3.6 hash contract for ordinary chains so
-        # every existing checkpoint remains resumable.
-        prepared["plan_hash"] = _fingerprint({
-            "base_plan_hash": plan["plan_hash"],
-            "source_audio_hash": source_hash,
-        })
-    return prepared
-
-
-def _plan_with_review_revision(plan: dict[str, Any], index: int,
-                               scene_prompt: str, seed: int) -> dict[str, Any]:
-    """Revise the current scene while preserving the accepted history contract."""
-    index = int(index)
-    if index < 1 or index > len(plan["shots"]):
-        raise ValueError("H3 review revision index is outside the plan.")
-    scene_prompt = str(scene_prompt or "").replace("\r\n", "\n").replace("\r", "\n").strip()
-    prefix = str(plan.get("prompt_prefix") or "").strip()
-    if not scene_prompt and not prefix:
-        raise ValueError(
-            "H3 review retry requires a scene prompt or shared prompt.")
-    seed = int(seed)
-    if seed < 0 or seed > MAX_SEED:
-        raise ValueError("H3 review retry seed is outside the uint64 range.")
-
-    revised = dict(plan)
-    revised["shots"] = [dict(shot) for shot in plan["shots"]]
-    shot = revised["shots"][index - 1]
-    full_prompt = "\n\n".join(part for part in (prefix, scene_prompt) if part)
-    shot["scene_prompt"] = scene_prompt
-    shot["prompt"] = full_prompt
-    shot["prompt_hash"] = hashlib.sha256(
-        full_prompt.encode("utf-8")).hexdigest()
-    shot["seed"] = seed
-
-    overrides = dict(revised.get("review_overrides") or {})
-    overrides[str(index)] = {
-        "scene_prompt": scene_prompt,
-        "prompt_hash": shot["prompt_hash"],
-        "seed": seed,
-    }
-    revised["review_overrides"] = overrides
-    base_plan_hash = str(revised.get("base_plan_hash") or revised["plan_hash"])
-    source_hash = str(
-        revised.get("compatibility", {}).get("source_audio_hash") or "none")
-    external_hash = str(
-        revised.get("compatibility", {}).get("external_context_hash") or "none")
-    revision_contract = {
-        "base_plan_hash": base_plan_hash,
-        "source_audio_hash": source_hash,
-        "review_overrides": overrides,
-    }
-    if external_hash != "none":
-        revision_contract["external_context_hash"] = external_hash
-    revised["plan_hash"] = _fingerprint(revision_contract)
-    return revised
-
-
-def _normalize_plan(
-    plan_json: str,
-    run_name: str,
-    width: int,
-    height: int,
-    context_length: int,
-    encode_mode: str,
-    anchor_mode: str,
-    crop: str,
-    audio_mode: str,
-    audio_context_length: int,
-    default_duration_seconds: float,
-    default_steps: int,
-    base_seed: int,
-    segment_crf: int,
-    generation_fingerprint: str = "",
-    preserve_delivered_duration: bool = True,
-    compensate_final_overlap_loss: bool = False,
-) -> dict[str, Any]:
-    try:
-        raw = json.loads(str(plan_json or ""))
-    except json.JSONDecodeError as exc:
-        raise ValueError("H3 Chain Plan JSON is invalid: %s" % exc) from exc
-    if isinstance(raw, list):
-        raw = {"shots": raw}
-    if not isinstance(raw, dict):
-        raise ValueError("H3 Chain Plan must be a JSON object or a list of shots.")
-
-    raw_shots = raw.get("shots")
-    if not isinstance(raw_shots, list) or not raw_shots:
-        raise ValueError("H3 Chain Plan requires a non-empty 'shots' list.")
-    if len(raw_shots) > MAX_SHOTS:
-        raise ValueError("H3 Chain Plan supports at most %d shots." % MAX_SHOTS)
-
-    width, height = int(width), int(height)
-    if width < 32 or height < 32 or width % 32 or height % 32:
-        raise ValueError("H3 chain width and height must be positive multiples of 32.")
-    context_length = int(context_length)
-    if context_length not in H3_CONTEXT_LENGTHS:
-        raise ValueError("H3 context length must be one of %s." % (H3_CONTEXT_LENGTHS,))
-    if encode_mode not in ("video", "frames"):
-        raise ValueError("Unknown H3 context encode mode %r." % encode_mode)
-    if anchor_mode not in ("head", "before"):
-        raise ValueError("Unknown H3 context anchor mode %r." % anchor_mode)
-    if crop not in ("disabled", "center"):
-        raise ValueError("Unknown H3 context crop mode %r." % crop)
-    if audio_mode not in AUDIO_MODES:
-        raise ValueError("Unknown H3 chain audio mode %r." % audio_mode)
-    default_steps = max(1, min(10000, int(default_steps)))
-    base_seed = max(0, min(MAX_SEED, int(base_seed)))
-    segment_crf = max(0, min(51, int(segment_crf)))
-
-    defaults = raw.get("defaults") if isinstance(raw.get("defaults"), dict) else {}
-    default_duration = float(defaults.get(
-        "duration_seconds", raw.get("duration_seconds", default_duration_seconds)))
-    default_steps = int(defaults.get("steps", raw.get("steps", default_steps)))
-    if not math.isfinite(default_duration) or default_duration <= 0:
-        raise ValueError("Default shot duration must be a finite positive number.")
-    if default_steps < 1:
-        raise ValueError("Default sampler steps must be at least 1.")
-
-    prompt_prefix = _prompt_text(
-        raw.get("prompt_prefix", raw.get("global_prompt", "")),
-        "H3 Chain prompt_prefix",
-    )
-    seen_ids: set[str] = set()
-    shots: list[dict[str, Any]] = []
-    stitched_frames = 0
-    for offset, item in enumerate(raw_shots):
-        index = offset + 1
-        if isinstance(item, str):
-            item = {"prompt": item}
-        if not isinstance(item, dict):
-            raise ValueError("Shot %d must be an object or prompt string." % index)
-
-        shot_id = _safe_name(item.get("id", "clip_%04d" % index),
-                             "clip_%04d" % index)
-        if shot_id in seen_ids:
-            raise ValueError("Duplicate H3 shot id %r." % shot_id)
-        seen_ids.add(shot_id)
-
-        prompt = _prompt_text(item.get("prompt", ""),
-                              "Shot %d (%s) prompt" % (index, shot_id))
-        if not prompt and not prompt_prefix:
-            raise ValueError(
-                "Shot %d (%s) requires a scene prompt or shared prompt." %
-                (index, shot_id))
-        scene_prompt = prompt
-        prompt = "\n\n".join(
-            part for part in (prompt_prefix, scene_prompt) if part)
-
-        explicit_length = item.get("length", item.get("frames"))
-        duration_based = explicit_length is None
-        if explicit_length is None:
-            duration = float(item.get("duration_seconds", default_duration))
-            if not math.isfinite(duration) or duration <= 0:
-                raise ValueError(
-                    "Shot %d duration must be a finite positive number." % index)
-            requested_delivered_frames = _h3_frame_length(duration)
-            raw_frames = requested_delivered_frames
-        else:
-            raw_frames = _validate_h3_length(explicit_length,
-                                                   "Shot %d length" % index)
-            requested_delivered_frames = raw_frames
-
-        if index == 1:
-            generation_start_frame = 0
-            delivered_frames = raw_frames
-        else:
-            if raw_frames <= context_length:
-                raise ValueError(
-                    "Shot %d has %d raw frames, not enough for a %d-frame "
-                    "continuation overlap." % (index, raw_frames, context_length))
-            if anchor_mode == "head":
-                generation_start_frame = stitched_frames - context_length
-                if duration_based and preserve_delivered_duration:
-                    # A duration is a user-facing delivered duration. Generate
-                    # enough valid H3 frames to carry the repeated context, then
-                    # trim both the overlap and any 17k+5 grid padding.
-                    raw_frames = _h3_frame_length_at_least(
-                        requested_delivered_frames + context_length)
-                    delivered_frames = requested_delivered_frames
-                else:
-                    # Explicit frame lengths retain their historical meaning as
-                    # raw sampler lengths for backwards compatibility.
-                    delivered_frames = raw_frames - context_length
-            else:
-                # `before` places context at negative coordinates, so no
-                # repeated head is delivered or trimmed from the new clip.
-                generation_start_frame = stitched_frames
-                delivered_frames = raw_frames
-
-        # Specialized source-timeline plans may generate the next valid H3
-        # length and explicitly discard only its grid-padding tail. This keeps
-        # exact source timing without pretending those padding frames are a
-        # continuation overlap.
-        explicit_delivered = item.get("delivered_frames")
-        if explicit_delivered is not None:
-            explicit_delivered = int(explicit_delivered)
-            if explicit_delivered < 1 or explicit_delivered > raw_frames:
-                raise ValueError(
-                    "Shot %d delivered_frames must be between 1 and raw length %d." %
-                    (index, raw_frames))
-            delivered_frames = explicit_delivered
-            requested_delivered_frames = explicit_delivered
-
-        steps = int(item.get("steps", default_steps))
-        if steps < 1 or steps > 10000:
-            raise ValueError("Shot %d steps must be between 1 and 10000." % index)
-        seed_value = item.get("seed")
-        seed = (_derived_seed(base_seed, index, shot_id)
-                if seed_value is None else int(seed_value))
-        if seed < 0 or seed > MAX_SEED:
-            raise ValueError("Shot %d seed is outside the uint64 range." % index)
-
-        shot = {
-            "index": index,
-            "id": shot_id,
-            # Kept separately so the review gate can edit only this scene
-            # without duplicating the shared prompt prefix.
-            "scene_prompt": scene_prompt,
-            "prompt": prompt,
-            "prompt_hash": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
-            "seed": seed,
-            "steps": steps,
-            "raw_frames": raw_frames,
-            "delivered_frames": delivered_frames,
-            "requested_delivered_frames": requested_delivered_frames,
-            "duration_based": duration_based,
-            "duration_compensated": bool(
-                duration_based and preserve_delivered_duration
-            ),
-            "generation_start_frame": generation_start_frame,
-            "audio_start_seconds": int(
-                item.get("audio_start_frame", generation_start_frame)
-            ) / float(FPS),
-            # An explicitly shorter delivered window means the remaining raw
-            # frames are H3-grid tail padding, not source-timeline content.
-            # Source audio must follow the delivered clock or the final block
-            # would incorrectly request samples beyond the source duration.
-            "audio_duration_seconds": (
-                delivered_frames if explicit_delivered is not None else raw_frames
-            ) / float(FPS),
-        }
-        shots.append(shot)
-        stitched_frames += delivered_frames
-
-    if bool(compensate_final_overlap_loss) and len(shots) > 1 and raw.get("source_timeline") != "masked_av":
-        # Masked AV intentionally treats each requested H3 length as a raw
-        # sampler length, so every continuation contributes context_length
-        # fewer delivered frames. Recover the complete requested timeline only
-        # in the final continuation. Extending the first reference-anchored shot
-        # changes the first seam's timing and makes scene 1 -> 2 behave
-        # differently from every later masked overlap. Keeping all earlier
-        # shots untouched preserves one identical seam contract throughout.
-        recovered_frames = (len(shots) - 1) * context_length
-        last = shots[-1]
-        # Recovering every earlier overlap in the last scene makes it grow with the scene count (20 x 10 s
-        # gave a 41 s final scene: more VRAM and time at the very end of a long run). Keep the final scene
-        # at most twice the longest other scene; the summary reports any time not recovered.
-        longest_other = max(int(shot["raw_frames"]) for shot in shots[:-1])
-        ceiling = max(2 * longest_other, int(last["raw_frames"]))
-        while recovered_frames > 0 and _h3_frame_length_at_least(
-                int(last["delivered_frames"]) + recovered_frames + context_length) > ceiling:
-            recovered_frames -= 1
-        unrecovered = (len(shots) - 1) * context_length - recovered_frames
-
-        desired_delivered = int(last["delivered_frames"]) + recovered_frames
-        compensated_raw = _h3_frame_length_at_least(
-            desired_delivered + context_length
-        )
-        tail_padding = compensated_raw - desired_delivered - context_length
-        last["raw_frames"] = compensated_raw
-        last["delivered_frames"] = desired_delivered
-        # Kept in step so an imported-video replan keeps the recovered time instead of resetting it.
-        last["requested_delivered_frames"] = desired_delivered
-        last["audio_duration_seconds"] = compensated_raw / float(FPS)
-        last["duration_compensated"] = True
-        last["masked_time_recovery_frames"] = recovered_frames
-        last["tail_padding_frames"] = tail_padding
-        if unrecovered:
-            last["masked_time_unrecovered_frames"] = unrecovered
-        stitched_frames += recovered_frames
-
-    for shot in shots[:-1]:
-        if shot["delivered_frames"] < context_length:
-            raise ValueError(
-                "Shot %d (%s) delivers only %d frames, but the next clip "
-                "requires %d context frames. Increase its length or reduce "
-                "context_length." %
-                (shot["index"], shot["id"], shot["delivered_frames"],
-                 context_length))
-
-    compatibility = {
-        "fps": FPS,
-        "width": width,
-        "height": height,
-        "context_length": context_length,
-        "encode_mode": encode_mode,
-        "anchor_mode": anchor_mode,
-        "crop": crop,
-        "audio_mode": audio_mode,
-        "audio_context_length": max(0, int(audio_context_length)),
-        "segment_crf": segment_crf,
-        # Model, VAE, references, CFG, and scheduler live outside this node's
-        # inputs. This caller-supplied tag lets a workflow make those external
-        # generation dependencies part of the resume contract.
-        "generation_fingerprint": str(generation_fingerprint or "").strip(),
-    }
-    plan = {
-        "version": PLAN_VERSION,
-        "run_name": _safe_name(run_name, "h3_chain"),
-        "director_mode": str(raw.get("director_mode") or "Continuous Story"),
-        "prompt_prefix": prompt_prefix,
-        "shots": shots,
-        "compatibility": compatibility,
-        "segment_crf": segment_crf,
-        "total_delivered_frames": stitched_frames,
-    }
-    plan["plan_hash"] = _fingerprint({
-        "director_mode": plan["director_mode"],
-        "compatibility": compatibility,
-        "shots": [{k: v for k, v in shot.items()
-                   if k not in ("prompt", "scene_prompt")}
-                  for shot in shots],
-    })
-    plan["summary"] = (
-        "%d clips; %d delivered frames (%.3fs) at %dx%d; context=%d; "
-        "audio=%s; run=%s" %
-        (len(shots), stitched_frames, stitched_frames / float(FPS), width,
-         height, context_length, audio_mode, plan["run_name"]))
-    unrecovered = sum(int(shot.get("masked_time_unrecovered_frames", 0)) for shot in shots)
-    if unrecovered:
-        plan["summary"] += ("; final scene capped at twice the longest scene: %.2fs of overlap time "
-                            "not recovered" % (unrecovered / float(FPS)))
-    return plan
-
-
-def _output_root() -> str:
-    return os.path.abspath(folder_paths.get_output_directory())
-
-
-def _run_dir(plan: dict[str, Any]) -> str:
-    root = _output_root()
-    path = os.path.abspath(os.path.join(root, plan["run_name"]))
-    if os.path.commonpath([root, path]) != root or path == root:
-        raise ValueError("H3 chain run path escapes the ComfyUI output directory.")
-    return path
-
-
-def _relative_output_path(path: str) -> str:
-    return os.path.relpath(os.path.abspath(path), _output_root())
-
-
-def _absolute_output_path(path: str) -> str:
-    if os.path.isabs(path):
-        resolved = os.path.abspath(path)
-    else:
-        resolved = os.path.abspath(os.path.join(_output_root(), path))
-    root = _output_root()
-    if os.path.commonpath([root, resolved]) != root:
-        raise ValueError("H3 chain artifact path escapes the output directory.")
-    return resolved
-
-
-def _video_output_item(path: str) -> dict[str, str]:
-    relative = _relative_output_path(path)
-    return {
-        "filename": os.path.basename(relative),
-        "subfolder": os.path.dirname(relative),
-        "type": "output",
-    }
-
-
-def _final_review_preview_key(document: dict[str, Any]) -> tuple[str, str]:
-    return (
-        _safe_name(document.get("run_name"), "h3_chain"),
-        str(document.get("plan_hash") or ""),
-    )
-
-
-def _publish_final_review_preview(
-    manifest: dict[str, Any], final_path: str, status: str
-) -> None:
-    """Replace the last scene preview with the assembled Simple H3 video."""
-    if manifest.get("format") != "h3_chain_manifest_v3":
-        return
-    # Keep the routing entry available for the duration of the execution.
-    # ComfyUI can evaluate an output assembler once inside the recursive graph
-    # and once again at the top level.  The second evaluation may replace a
-    # temporary MP4, so it must also republish the new path instead of leaving
-    # the player pointing at the first (now removed) file.
-    pending = _PENDING_FINAL_REVIEW_PREVIEWS.get(
-        _final_review_preview_key(manifest))
-    if pending is None or PromptServer is None or PromptServer.instance is None:
-        return
-    payload = {
-        "token": pending["token"],
-        "node_id": pending["node_id"],
-        "action": "final",
-        "status": status,
-        "final_video": _video_output_item(final_path),
-    }
-    try:
-        PromptServer.instance.send_sync(
-            "simple_h3_chain_review_resolved", payload,
-            pending.get("client_id"))
-    except Exception as exc:
-        _LOG.warning(
-            "Simple H3 could not publish the assembled video to Review: %s",
-            exc)
-
-
-def _artifact_paths(plan: dict[str, Any], index: int) -> dict[str, str]:
-    run_dir = _run_dir(plan)
-    return {
-        "run_dir": run_dir,
-        "segment": os.path.join(
-            run_dir, "previews", "base", "clip_%04d.mp4" % index
-        ),
-        "checkpoint": os.path.join(run_dir, "checkpoints",
-                                   "clip_%04d.safetensors" % index),
-        "metadata": os.path.join(run_dir, "checkpoints", "clip_%04d.json" % index),
-    }
-
-
-def _run_archive_paths(plan: dict[str, Any]) -> dict[str, str]:
-    run_dir = _run_dir(plan)
-    return {
-        "plan": os.path.join(run_dir, "plan.json"),
-        "workflow": os.path.join(run_dir, "workflow.json"),
-        "api_prompt": os.path.join(run_dir, "api_prompt.json"),
-    }
-
-
-def _versioned_path(path: str, transaction: str) -> str:
-    stem, extension = os.path.splitext(path)
-    return "%s.%s%s" % (stem, transaction, extension)
-
-
-def _file_sha256(path: str) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        while True:
-            block = handle.read(1024 * 1024)
-            if not block:
-                break
-            digest.update(block)
-    return digest.hexdigest()
-
-
-def _safe_unlink(path: str) -> None:
-    try:
-        os.unlink(path)
-    except FileNotFoundError:
-        pass
-
-
-def _atomic_text(path: str, value: str) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    temporary = "%s.%s.tmp" % (path, uuid.uuid4().hex)
-    try:
-        # Write exact UTF-8 bytes so Windows does not silently translate LF to
-        # CRLF. Prompt hashes are defined over the normalized UTF-8 text.
-        with open(temporary, "wb") as handle:
-            handle.write(str(value).encode("utf-8"))
-        os.replace(temporary, path)
-    finally:
-        _safe_unlink(temporary)
-
-
-def _cleanup_previous_artifacts(plan: dict[str, Any], index: int,
-                                previous_metadata: Any,
-                                keep: set[str]) -> None:
-    if not isinstance(previous_metadata, dict):
-        return
-    previous = previous_metadata.get("segment")
-    if not isinstance(previous, dict):
-        return
-    canonical = _artifact_paths(plan, index)
-    allowed = {
-        "segment": os.path.dirname(canonical["segment"]),
-        "checkpoint": os.path.dirname(canonical["checkpoint"]),
-        "prompt_file": os.path.dirname(canonical["segment"]),
-    }
-    prefix = "clip_%04d" % index
-    for key in ("segment", "checkpoint", "prompt_file"):
-        value = previous.get(key)
-        if not isinstance(value, str):
-            continue
-        try:
-            path = _absolute_output_path(value)
-        except (ValueError, OSError):
-            continue
-        if (path in keep or os.path.dirname(path) != allowed[key] or
-                not os.path.basename(path).startswith(prefix)):
-            continue
-        try:
-            _safe_unlink(path)
-        except OSError as exc:
-            _LOG.warning("H3 Chain could not clean old %s artifact %s: %s",
-                         key, path, exc)
-
-
-def _atomic_json(path: str, value: Any) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    temporary = "%s.%s.tmp" % (path, uuid.uuid4().hex)
-    try:
-        with open(temporary, "w", encoding="utf-8") as handle:
-            json.dump(value, handle, ensure_ascii=False, indent=2, sort_keys=True)
-            handle.write("\n")
-        os.replace(temporary, path)
-    finally:
-        _safe_unlink(temporary)
-
-
-def _read_json(path: str) -> Any:
-    with open(path, "r", encoding="utf-8") as handle:
-        return json.load(handle)
-
-
-def _effective_editor_plan(plan: dict[str, Any]) -> dict[str, Any]:
-    """Return an exact, editable plan source for this execution revision."""
-    return {
-        "prompt_prefix": str(plan.get("prompt_prefix") or ""),
-        "shots": [{
-            "id": shot["id"],
-            "prompt": shot.get("scene_prompt", ""),
-            "length": int(shot["raw_frames"]),
-            "steps": int(shot["steps"]),
-            # A decimal string remains exact when the workflow passes through
-            # JavaScript, including uint64 values above Number.MAX_SAFE_INTEGER.
-            "seed": str(int(shot["seed"])),
-        } for shot in plan["shots"]],
-    }
-
-
-def _json_document(value: Any) -> Any:
-    """Clone one JSON document, accepting ComfyUI's occasional string form."""
-    if isinstance(value, str):
-        try:
-            value = json.loads(value)
-        except json.JSONDecodeError:
-            return None
-    if not isinstance(value, (dict, list)):
-        return None
-    try:
-        return json.loads(json.dumps(value, ensure_ascii=False))
-    except (TypeError, ValueError):
-        return None
-
-
-def _matching_plan_node_ids(api_prompt: Any,
-                            plan: dict[str, Any]) -> tuple[Any, set[str]]:
-    document = _json_document(api_prompt)
-    if not isinstance(document, dict):
-        return None, set()
-    effective_json = json.dumps(
-        _effective_editor_plan(plan), ensure_ascii=False, indent=2)
-    candidates: list[tuple[str, dict[str, Any]]] = []
-    exact: list[tuple[str, dict[str, Any]]] = []
-    for node_id, node in document.items():
-        if not isinstance(node, dict) or node.get("class_type") != "MiniMaxH3ChainPlan":
-            continue
-        inputs = node.get("inputs")
-        if not isinstance(inputs, dict):
-            continue
-        candidate = (str(node_id), inputs)
-        candidates.append(candidate)
-        run_name = inputs.get("run_name")
-        if (isinstance(run_name, str) and
-                _safe_name(run_name, "h3_chain") == plan["run_name"]):
-            exact.append(candidate)
-    selected = exact or (candidates if len(candidates) == 1 else [])
-    for _node_id, inputs in selected:
-        inputs["plan_json"] = effective_json
-    return document, {node_id for node_id, _inputs in selected}
-
-
-def _patched_workflow(workflow: Any, plan: dict[str, Any],
-                      plan_node_ids: set[str]) -> Any:
-    document = _json_document(workflow)
-    if not isinstance(document, dict):
-        return None
-    nodes = document.get("nodes")
-    if not isinstance(nodes, list):
-        return document
-    effective_json = json.dumps(
-        _effective_editor_plan(plan), ensure_ascii=False, indent=2)
-    candidates = [node for node in nodes if isinstance(node, dict) and
-                  node.get("type") == "MiniMaxH3ChainPlan"]
-    selected = []
-    for node in candidates:
-        widgets = node.get("widgets_values")
-        node_id = str(node.get("id"))
-        run_name = (widgets[1] if isinstance(widgets, list) and len(widgets) > 1
-                    else None)
-        if (node_id in plan_node_ids or
-                (isinstance(run_name, str) and
-                 _safe_name(run_name, "h3_chain") == plan["run_name"])):
-            selected.append(node)
-    if not selected and len(candidates) == 1:
-        selected = candidates
-    for node in selected:
-        widgets = node.get("widgets_values")
-        if isinstance(widgets, list) and widgets:
-            widgets[0] = effective_json
-    return document
-
-
-def _write_run_archives(plan: dict[str, Any], api_prompt: Any = None,
-                        extra_pnginfo: Any = None) -> dict[str, str]:
-    """Persist recovery documents and return output-relative paths.
-
-    `plan.json` is always written and represents the exact effective revision,
-    including review-gate prompt/seed changes. The frontend workflow and API
-    prompt are written when ComfyUI supplies their standard hidden metadata.
-    Existing workflow archives are retained if a non-Comfy caller later saves
-    another segment without hidden metadata.
-    """
-    paths = _run_archive_paths(plan)
-    archived_plan = dict(plan)
-    archived_plan["format"] = "h3_chain_plan_archive_v1"
-    archived_plan["editor_plan"] = _effective_editor_plan(plan)
-    _atomic_json(paths["plan"], archived_plan)
-
-    patched_prompt, plan_node_ids = _matching_plan_node_ids(api_prompt, plan)
-    if patched_prompt is not None:
-        _atomic_json(paths["api_prompt"], patched_prompt)
-
-    workflow = None
-    if isinstance(extra_pnginfo, dict):
-        workflow = extra_pnginfo.get("workflow")
-    patched_workflow = _patched_workflow(workflow, plan, plan_node_ids)
-    if patched_workflow is not None:
-        _atomic_json(paths["workflow"], patched_workflow)
-
-    return _available_run_archives(plan)
-
-
-def _available_run_archives(plan: dict[str, Any]) -> dict[str, str]:
-    paths = _run_archive_paths(plan)
-    return {key: _relative_output_path(path) for key, path in paths.items()
-            if os.path.isfile(path)}
-
-
-def _archive_media_metadata(archives: Any) -> dict[str, str]:
-    """Load ComfyUI-compatible video tags from persisted run archives."""
-    if not isinstance(archives, dict):
-        return {}
-    metadata = {}
-    for archive_key, tag in (("api_prompt", "prompt"),
-                             ("workflow", "workflow"),
-                             ("plan", "h3_plan")):
-        value = archives.get(archive_key)
-        if not isinstance(value, str):
-            continue
-        try:
-            document = _read_json(_absolute_output_path(value))
-        except (OSError, ValueError, json.JSONDecodeError) as exc:
-            _LOG.warning("H3 Chain could not embed %s metadata: %s",
-                         archive_key, exc)
-            continue
-        metadata[tag] = json.dumps(document, ensure_ascii=False,
-                                   separators=(",", ":"))
-    return metadata
-
-
-def _prompt_fields(plan: dict[str, Any], index: int) -> dict[str, Any]:
-    shot = plan["shots"][int(index) - 1]
-    return {
-        "prompt_prefix": str(plan.get("prompt_prefix") or ""),
-        "scene_prompt": str(shot.get("scene_prompt") or ""),
-        "prompt": str(shot.get("prompt") or ""),
-        "prompt_hash": str(shot["prompt_hash"]),
-    }
-
-
-def _tensor_cpu_clone(value: Any) -> Any:
-    if torch is not None and torch.is_tensor(value):
-        return value.detach().cpu().contiguous().clone()
-    return value
-
-
-def _compact_latent(latent: dict[str, Any]) -> dict[str, Any]:
-    parts = _streams_from_latent(latent)
-    if len(parts) < 2:
-        raise ValueError("H3 Chain requires a sampled MiniMax AV latent.")
-    return {"samples": [_tensor_cpu_clone(parts[0]),
-                        _tensor_cpu_clone(parts[1])]}
-
-
-def _public_segment(value: dict[str, Any]) -> dict[str, Any]:
-    return {key: value[key] for key in (
-        "index", "id", "segment", "checkpoint", "metadata",
-        "prompt_file", "raw_frames", "delivered_frames", "history_hash",
-        "prompt_prefix", "scene_prompt", "prompt", "prompt_hash", "archives",
-        "seed", "steps", "sample_rate", "segment_sha256",
-        "checkpoint_sha256", "prompt_file_sha256") if key in value}
-
-
-def _verify_segment_artifacts(segment: dict[str, Any], index: int) -> None:
-    if int(segment.get("index", -1)) != int(index):
-        raise ValueError(
-            "H3 chain metadata slot %d points to segment index %r." %
-            (index, segment.get("index")))
-    # A latent-only run intentionally has no encoded scene MP4. The checkpoint
-    # remains mandatory because it is the transactional recovery source and the
-    # input to final windowed upscale/refinement.
-    artifact_pairs = [("checkpoint", "checkpoint_sha256")]
-    if segment.get("segment") or segment.get("segment_sha256"):
-        artifact_pairs.insert(0, ("segment", "segment_sha256"))
-    for key, hash_key in artifact_pairs:
-        value = segment.get(key)
-        expected_hash = str(segment.get(hash_key) or "")
-        if not isinstance(value, str) or not expected_hash:
-            raise ValueError(
-                "H3 chain clip %d metadata has no verified %s artifact." %
-                (index, key))
-        artifact = _absolute_output_path(value)
-        if not os.path.isfile(artifact):
-            raise FileNotFoundError(
-                "H3 chain clip %d %s is missing: %s" %
-                (index, key, artifact))
-        actual_hash = _file_sha256(artifact)
-        if actual_hash != expected_hash:
-            raise ValueError(
-                "H3 chain clip %d %s failed its SHA-256 integrity check." %
-                (index, key))
-    prompt_file = segment.get("prompt_file")
-    if isinstance(prompt_file, str):
-        prompt_path = _absolute_output_path(prompt_file)
-        if not os.path.isfile(prompt_path):
-            raise FileNotFoundError(
-                "H3 chain clip %d prompt sidecar is missing: %s" %
-                (index, prompt_path))
-        artifact_hash = str(segment.get("prompt_file_sha256") or "")
-        if artifact_hash:
-            actual_hash = _file_sha256(prompt_path)
-        else:
-            # Records saved before prompt_file_sha256 used prompt_hash for this
-            # check. Windows text-mode writes converted LF to CRLF, so compare
-            # their normalized text while retaining strict raw-byte checks for
-            # all newly saved sidecars.
-            with open(prompt_path, "r", encoding="utf-8", newline=None) as handle:
-                prompt_text = handle.read()
-            prompt_text = prompt_text.replace("\r\n", "\n").replace("\r", "\n")
-            actual_hash = hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()
-            artifact_hash = str(segment.get("prompt_hash") or "")
-        if not artifact_hash or actual_hash != artifact_hash:
-            raise ValueError(
-                "H3 chain clip %d prompt sidecar failed its SHA-256 integrity "
-                "check." % index)
-
-
-def _load_resume_state(plan: dict[str, Any], start_clip: int) -> dict[str, Any]:
-    if _st_load is None:
-        raise RuntimeError("safetensors is required to resume H3 chains.")
-    previous_index = start_clip - 1
-    segments = []
-    previous_meta = None
-    for index in range(1, previous_index + 1):
-        paths = _artifact_paths(plan, index)
-        if not os.path.isfile(paths["metadata"]):
-            raise FileNotFoundError(
-                "Cannot resume clip %d: metadata for predecessor clip %d is "
-                "missing: %s" % (start_clip, index, paths["metadata"]))
-        metadata = _read_json(paths["metadata"])
-        expected = _history_hash(plan, index)
-        if metadata.get("history_hash") != expected:
-            raise ValueError(
-                "Cannot resume clip %d: clip %d was generated from different "
-                "settings, prompts, seeds, or durations." % (start_clip, index))
-        segment = metadata.get("segment")
-        if not isinstance(segment, dict):
-            raise ValueError("Checkpoint metadata for clip %d has no segment." % index)
-        if segment.get("history_hash") != expected:
-            raise ValueError(
-                "Checkpoint segment record for clip %d has a mismatched history."
-                % index)
-        _verify_segment_artifacts(segment, index)
-        restored = _public_segment(segment)
-        for key, value in _prompt_fields(plan, index).items():
-            restored.setdefault(key, value)
-        segments.append(restored)
-        previous_meta = metadata
-
-    if previous_meta is None:
-        raise RuntimeError("Internal resume error: predecessor metadata unavailable.")
-    checkpoint = _absolute_output_path(previous_meta["segment"]["checkpoint"])
-    tensors = _st_load(checkpoint)
-    required = {"context_frames", "video", "audio"}
-    missing = sorted(required - set(tensors))
-    if missing:
-        raise ValueError("H3 chain checkpoint is missing tensors: %s" % missing)
-    expected_context = min(
-        int(plan["compatibility"]["context_length"]),
-        int(plan["shots"][previous_index - 1]["delivered_frames"]))
-    if int(tensors["context_frames"].shape[0]) != expected_context:
-        raise ValueError(
-            "H3 chain predecessor checkpoint contains %d context frames; "
-            "expected %d." %
-            (int(tensors["context_frames"].shape[0]), expected_context))
-    return {
-        "plan": plan,
-        "index": start_clip,
-        "previous_frames": tensors["context_frames"],
-        "previous_latent": {"samples": [tensors["video"], tensors["audio"]]},
-        "previous_refined_latent": (
-            {"samples": [tensors["refined_video"], tensors["refined_audio"]]}
-            if "refined_video" in tensors and "refined_audio" in tensors
-            else None
-        ),
-        "segments": segments,
-        "resumed_from": previous_index,
-    }
-
-
-def _initial_state(plan: dict[str, Any], start_clip: int,
-                   end_clip: int | None = None,
-                   external_context: dict[str, Any] | None = None) -> dict[str, Any]:
-    total = len(plan["shots"])
-    start_clip = int(start_clip)
-    if start_clip < 1 or start_clip > total:
-        raise ValueError("start_clip must be between 1 and %d." % total)
-    end_clip = total if end_clip is None else int(end_clip)
-    if end_clip < start_clip or end_clip > total:
-        raise ValueError(
-            "end_clip must be between start_clip %d and %d." %
-            (start_clip, total))
-    if start_clip > 1:
-        state = _load_resume_state(plan, start_clip)
-    else:
-        state = {
-            "plan": plan,
-            "index": 1,
-            "previous_frames": (
-                external_context.get("context_frames")
-                if isinstance(external_context, dict) else None),
-            # a clip continued from the Clip Bin brings its sampled latent (Save Scene & Final): the first
-            # scene then continues it with masked AV, exactly as scenes continue inside one run
-            "previous_latent": (
-                external_context.get("previous_latent")
-                if isinstance(external_context, dict) else None),
-            "previous_refined_latent": (
-                external_context.get("previous_refined_latent")
-                if isinstance(external_context, dict) else None),
-            "previous_audio": (
-                external_context.get("context_audio")
-                if isinstance(external_context, dict) else None),
-            "keystone_latent": (
-                external_context.get("keystone_latent")
-                if isinstance(external_context, dict) else None),
-            "external_context": bool(external_context is not None),
-            "segments": [],
-            "resumed_from": 0,
-        }
-    state["range_start"] = start_clip
-    state["end_clip"] = end_clip
-    return state
-
-
-def _slice_audio(audio: dict[str, Any], start_seconds: float,
-                 duration_seconds: float,
-                 pad_silence: bool = False) -> dict[str, Any]:
-    waveform, sample_rate = _validate_audio(audio, "H3 source audio")
-    total = int(waveform.shape[-1])
-    start = max(0, int(round(float(start_seconds) * sample_rate)))
-    end = max(start + 1, int(round(
-        (float(start_seconds) + float(duration_seconds)) * sample_rate)))
-    wanted = end - start
-    if pad_silence and end > total:
-        padded = _pad_audio_to_samples(
-            audio, end, "H3 silent placeholder audio")
-        return {
-            "waveform": padded["waveform"][..., start:end],
-            "sample_rate": sample_rate,
-        }
-    if start >= total:
-        raise ValueError(
-            "H3 source audio ends at %.3fs, before this clip's %.3fs start." %
-            (total / float(sample_rate), start_seconds))
-    if end > total:
-        raise ValueError(
-            "H3 source audio is too short for this chain: clip window "
-            "%.3f..%.3fs requires %d samples, but the waveform ends at %.3fs. "
-            "Short audio would truncate the final video." %
-            (start_seconds, start_seconds + duration_seconds, wanted,
-             total / float(sample_rate)))
-    return {"waveform": waveform[..., start:end], "sample_rate": sample_rate}
-
-
-def _slice_audio_after_external_context(
-    source_audio: dict[str, Any],
-    external_audio: dict[str, Any] | None,
-    raw_frames: int,
-    lead_frames: int,
-    pad_silence: bool,
-) -> dict[str, Any]:
-    """Build scene 1 audio as imported tail + extension soundtrack start."""
-    waveform, sample_rate = _audio_waveform_3d(
-        source_audio, "H3 source audio")
-    channels = int(waveform.shape[1])
-    total_samples = int(round(int(raw_frames) / float(FPS) * sample_rate))
-    lead_samples = int(round(int(lead_frames) / float(FPS) * sample_rate))
-    lead_samples = min(lead_samples, total_samples)
-    extension_samples = total_samples - lead_samples
-    if int(waveform.shape[-1]) < extension_samples:
-        if pad_silence and _audio_is_silent(waveform):
-            source = _pad_audio_to_samples(
-                {"waveform": waveform, "sample_rate": sample_rate},
-                extension_samples, "H3 silent extension soundtrack")
-            extension = source["waveform"]
-        else:
-            raise ValueError(
-                "H3 extension soundtrack has %d samples; scene 1 requires %d "
-                "after its imported-video audio lead." %
-                (int(waveform.shape[-1]), extension_samples))
-    else:
-        extension = waveform[..., :extension_samples]
-    if external_audio is None:
-        lead = torch.zeros(
-            (1, channels, lead_samples), dtype=extension.dtype,
-            device=extension.device)
-    else:
-        lead = _resample_audio_tail_exact(
-            external_audio, sample_rate, lead_samples, channels,
-            "H3 existing-video context audio")["waveform"].to(
-                device=extension.device, dtype=extension.dtype)
-    return {
-        "waveform": torch.cat((lead, extension), dim=-1),
-        "sample_rate": sample_rate,
-    }
-
-
-def _write_segment_video(images: Any, path: str, fps: int, crf: int,
-                         metadata: dict[str, Any] | None = None) -> None:
-    if av is None or torch is None:
-        raise RuntimeError("H3 segment saving requires PyAV and torch.")
-    if len(images.shape) != 4 or int(images.shape[0]) < 1:
-        raise ValueError("H3 segment images must be [frames,height,width,channels].")
-    height, width = int(images.shape[1]), int(images.shape[2])
-    if width % 2 or height % 2:
-        raise ValueError("H.264 segment dimensions must be even.")
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    temporary = path[:-4] + ".tmp.mp4"
-    if os.path.exists(temporary):
-        os.unlink(temporary)
-    container = None
-    try:
-        container = av.open(
-            temporary, mode="w",
-            options={"movflags": "use_metadata_tags+faststart"})
-        if metadata:
-            for key, value in metadata.items():
-                if value is not None:
-                    container.metadata[str(key)] = str(value)
-        stream = container.add_stream("libx264", rate=Fraction(int(fps), 1))
-        stream.width = width
-        stream.height = height
-        stream.pix_fmt = "yuv420p"
-        stream.options = {"crf": str(int(crf)), "preset": "medium"}
-        for image in images:
-            array = (torch.clamp(image[..., :3] * 255.0, 0, 255)
-                     .to(device="cpu", dtype=torch.uint8).numpy())
-            frame = av.VideoFrame.from_ndarray(array, format="rgb24")
-            for packet in stream.encode(frame):
-                container.mux(packet)
-        for packet in stream.encode():
-            container.mux(packet)
-        container.close()
-        container = None
-        os.replace(temporary, path)
+        audio_ok = len(before) > 1 and len(now) > 1 and before[1].shape[1] == now[1].shape[1]
+        return bool(video_ok and audio_ok)
     except Exception:
-        if container is not None:
-            container.close()
-        if os.path.exists(temporary):
-            os.unlink(temporary)
-        raise
+        return False
 
 
-def _write_wav(audio: dict[str, Any], path: str) -> None:
-    if torch is None:
-        raise RuntimeError("H3 chain audio assembly requires torch.")
-    waveform = audio["waveform"]
-    if len(waveform.shape) == 3:
-        waveform = waveform[0]
-    elif len(waveform.shape) == 1:
-        waveform = waveform.unsqueeze(0)
-    if len(waveform.shape) != 2:
-        raise ValueError("H3 chain audio must be [batch,channels,samples].")
-    pcm = (torch.clamp(waveform, -1.0, 1.0).movedim(0, 1) * 32767.0)
-    pcm = pcm.round().to(device="cpu", dtype=torch.int16).contiguous().numpy()
-    with wave.open(path, "wb") as handle:
-        handle.setnchannels(int(pcm.shape[1]))
-        handle.setsampwidth(2)
-        handle.setframerate(int(audio["sample_rate"]))
-        handle.writeframes(pcm.tobytes())
+class _SplitTrim(int):
+    """INT-compatible contract carrying head overlap trim + MAGI-2 pre-still tail alignment trim."""
+
+    def __new__(cls, head: int, tail: int):
+        obj = int.__new__(cls, max(0, int(head)) + max(0, int(tail)))
+        obj.head = max(0, int(head))
+        obj.tail = max(0, int(tail))
+        return obj
 
 
-def _external_video_frame_indices(frame_count: int, source_fps: float) -> Any:
-    frame_count = int(frame_count)
-    source_fps = float(source_fps)
-    if frame_count < 1:
-        raise ValueError("H3 existing-video source contains no frames.")
-    if not math.isfinite(source_fps) or source_fps <= 0:
-        raise ValueError("H3 existing-video source_fps must be positive.")
-    target_count = max(1, int(round(frame_count * FPS / source_fps)))
-    # CFR sample at each 24 fps target timestamp. floor() avoids looking ahead
-    # across the join; the final selected frame remains the latest available
-    # source frame at that instant.
-    return (torch.arange(target_count, dtype=torch.float64) *
-            (source_fps / float(FPS))).floor().to(dtype=torch.long).clamp(
-                min=0, max=frame_count - 1)
+WORK_FOLDER = "_work"
+_work_cleared: set[str] = set()
 
 
-def _resolve_video_inputs(source_video: Any, source_frames: Any,
-                          source_audio: Any, source_fps: float,
-                          label: str) -> tuple[Any, Any, float, str]:
-    """Resolve native VIDEO or decoded IMAGE/AUDIO without hiding provenance."""
-    if source_video is not None and source_frames is not None:
-        raise ValueError(
-            "%s received both source_video and source_frames. Connect one "
-            "video input route only." % label)
-    input_route = "decoded IMAGE/AUDIO"
-    if source_video is not None:
-        get_components = getattr(source_video, "get_components", None)
-        if not callable(get_components):
-            raise ValueError(
-                "%s source_video must be a native ComfyUI VIDEO value with "
-                "get_components()." % label)
+def _safe_run_name(value: str) -> str:
+    if "/" in str(value).replace("\\", "/").strip().strip("/"):
+        return _chain._safe_name(value, "magi2_chain")
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(value or "magi2_chain")).strip("._-")
+    return cleaned or "magi2_chain"
+
+
+_DATE_TOKEN = re.compile(r"%date:([^%]+)%", re.IGNORECASE)
+
+
+def _expand_date_tokens(value: str, now=None) -> str:
+    now = now or datetime.now()
+
+    def replace(match):
+        pattern = match.group(1)
+        for source, target in (
+            ("yyyy", "%Y"), ("YYYY", "%Y"),
+            ("yy", "%y"), ("YY", "%y"),
+            ("MM", "%m"), ("dd", "%d"), ("DD", "%d"),
+            ("HH", "%H"), ("hh", "%H"),
+            ("mm", "%M"), ("ss", "%S"),
+        ):
+            pattern = pattern.replace(source, target)
         try:
-            components = get_components()
-        except Exception as exc:
-            raise ValueError(
-                "%s source_video could not be decoded: %s" %
-                (label, exc)) from exc
-        source_frames = getattr(components, "images", None)
-        try:
-            source_fps = float(getattr(components, "frame_rate"))
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                "%s source_video has no valid frame rate." % label) from exc
-        if source_audio is None:
-            source_audio = getattr(components, "audio", None)
-        input_route = "native VIDEO"
-    elif source_frames is None:
-        raise ValueError(
-            "%s requires source_video or source_frames." % label)
-    return source_frames, source_audio, float(source_fps), input_route
+            return now.strftime(pattern)
+        except ValueError:
+            return now.strftime("%Y-%m-%d")
+
+    return _DATE_TOKEN.sub(replace, str(value or "final"))
 
 
-class MiniMaxH3ReferenceVideoPrepare:
-    """Prepare a synchronized source performance for one-pass H3 Ref2VA."""
+def _versioned_final_name(manifest: dict, requested: str) -> str:
+    expanded = _expand_date_tokens(requested)
+    base = _chain._safe_name(expanded, "final")
+    run_name = _chain._safe_name(manifest.get("run_name"), "magi2_chain")
+    final_dir = os.path.join(_chain._output_root(), run_name, "final")
+    candidate = base
+    version = 2
+    while os.path.exists(os.path.join(final_dir, candidate + ".mp4")):
+        candidate = f"{base}_v{version}"
+        version += 1
+    return candidate
 
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "length": ("INT", {
-                    "default": 209, "min": 5, "max": MAX_H3_FRAMES,
-                    "step": 17,
-                    "tooltip": "Exact H3 output/reference length. It must "
-                               "satisfy length % 17 == 5. The source video "
-                               "and copied soundtrack must both cover it."}),
-                "source_fps": ("FLOAT", {
-                    "default": 24.0, "min": 0.001, "max": 1000.0,
-                    "step": 0.001,
-                    "tooltip": "Actual frame rate represented by "
-                               "source_frames. It is ignored for native "
-                               "VIDEO, which carries its own exact FPS."}),
-            },
-            "optional": {
-                "source_video": ("VIDEO", {
-                    "tooltip": "Native ComfyUI VIDEO from core Load Video or "
-                               "another VIDEO loader. Its frames, embedded "
-                               "audio, and exact FPS are decoded directly."}),
-                "source_frames": ("IMAGE", {
-                    "tooltip": "Decoded IMAGE batch from VHS or another "
-                               "loader. Connect this instead of source_video "
-                               "and provide its actual source_fps."}),
-                "source_audio": ("AUDIO", {
-                    "tooltip": "Soundtrack paired with source_frames, or an "
-                               "override for native VIDEO audio. The node "
-                               "copies its opening samples exactly; it never "
-                               "time-stretches or silently pads them."}),
-            },
-        }
 
-    RETURN_TYPES = ("IMAGE", "AUDIO", "INT", "STRING")
-    RETURN_NAMES = ("ref_video", "source_audio", "length", "status")
-    OUTPUT_TOOLTIPS = (
-        "The source performance sampled at H3's 24 fps for Ref2VA.",
-        "The original source waveform cut exactly to the selected duration.",
-        "Validated H3 frame length for the stock Ref2VA length input.",
-        "Input route, source timing, selected frame count, and copied audio.",
+class SimpleMagi2ChainPlan(_chain.Magi2ChainPlan):
+    """Streamlined front-end planner for MAGI-2 multi-shot Story Director chains."""
+
+    RETURN_TYPES = (
+        _chain.PLAN_TYPE, "STRING", "INT", "INT", "INT", "FLOAT", "STRING", "BOOLEAN"
     )
-    FUNCTION = "prepare"
-    CATEGORY = "conditioning/minimax/contex_loop"
-    DESCRIPTION = ("Normalize a native VIDEO or IMAGE/AUDIO source to an "
-                   "exact one-pass H3 Ref2VA performance reference while "
-                   "copying, not regenerating, its synchronized soundtrack.")
-
-    def prepare(self, length=209, source_fps=24.0, source_video=None,
-                source_frames=None, source_audio=None):
-        length = _validate_h3_length(length, "H3 reference-video length")
-        source_frames, source_audio, source_fps, input_route = (
-            _resolve_video_inputs(
-                source_video, source_frames, source_audio, source_fps,
-                "H3 reference-video prep"))
-        if torch is None or not torch.is_tensor(source_frames):
-            raise ValueError(
-                "H3 reference-video source_frames must be an IMAGE tensor.")
-        if source_frames.ndim != 4 or int(source_frames.shape[-1]) < 3:
-            raise ValueError(
-                "H3 reference-video source_frames must be "
-                "[frames,height,width,channels]; got %r." %
-                (getattr(source_frames, "shape", None),))
-
-        indices = _external_video_frame_indices(
-            int(source_frames.shape[0]), source_fps)
-        available = int(indices.numel())
-        if available < length:
-            raise ValueError(
-                "H3 reference-video source becomes %d frames at 24 fps, but "
-                "length is %d. Choose a shorter H3-valid length or supply a "
-                "longer video." % (available, length))
-        selected = source_frames.index_select(
-            0, indices[:length].to(device=source_frames.device))
-
-        if source_audio is None:
-            raise ValueError(
-                "H3 reference-video prep requires source audio so the final "
-                "soundtrack can be copied unchanged.")
-        waveform, sample_rate = _audio_waveform_3d(
-            source_audio, "H3 reference-video source audio")
-        required_samples = int(round(length / float(FPS) * sample_rate))
-        available_samples = int(waveform.shape[-1])
-        if available_samples < required_samples:
-            raise ValueError(
-                "H3 reference-video source audio contains %d samples at %d "
-                "Hz, but %d frames require %d. Choose a shorter H3-valid "
-                "length; this node will not pad or stretch the soundtrack." %
-                (available_samples, sample_rate, length, required_samples))
-        copied_audio = {
-            "waveform": waveform[..., :required_samples].clone(),
-            "sample_rate": sample_rate,
-        }
-        status = (
-            "%s: %d frames at %.6g fps -> %d frames at %d fps; copied "
-            "%d audio samples at %d Hz (%.3fs)" %
-            (input_route, int(source_frames.shape[0]), source_fps, length, FPS,
-             required_samples, sample_rate, length / float(FPS)))
-        return selected, copied_audio, length, status
-
-
-def _external_prelude_paths(plan: dict[str, Any], fingerprint: str) -> dict[str, str]:
-    directory = os.path.join(_run_dir(plan), "source")
-    stem = "existing_video_%s" % str(fingerprint)[:20]
-    return {
-        "video": os.path.join(directory, stem + ".mp4"),
-        "audio": os.path.join(directory, stem + ".safetensors"),
-        "metadata": os.path.join(directory, stem + ".json"),
-    }
-
-
-def _save_external_audio(audio: dict[str, Any], path: str) -> None:
-    if _st_save is None:
-        raise RuntimeError(
-            "safetensors is required to preserve existing-video audio.")
-    waveform, sample_rate = _audio_waveform_3d(
-        audio, "H3 existing-video prelude audio")
-    temporary = "%s.%s.tmp" % (path, uuid.uuid4().hex)
-    try:
-        _st_save({"waveform": waveform.detach().cpu().contiguous()}, temporary,
-                 metadata={
-                     "format": "h3_existing_video_audio_v1",
-                     "sample_rate": str(sample_rate),
-                 })
-        os.replace(temporary, path)
-    finally:
-        _safe_unlink(temporary)
-
-
-class MiniMaxH3ChainExternalVideo:
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "plan": (PLAN_TYPE, {
-                    "tooltip": "The active H3 Chain Plan. Its canvas, crop, "
-                               "context length, quality, and run folder are "
-                               "used to prepare the imported video tail."}),
-                "source_fps": ("FLOAT", {
-                    "default": 24.0, "min": 0.001, "max": 1000.0,
-                    "step": 0.001,
-                    "tooltip": "Actual frame rate represented by source_frames "
-                               "when using the separate IMAGE/AUDIO route. It "
-                               "is ignored when source_video is connected, "
-                               "because native VIDEO carries its own exact FPS."}),
-                "prepend_original": ("BOOLEAN", {
-                    "default": True,
-                    "tooltip": "Persist a normalized copy of the complete "
-                               "existing video and place it before generated "
-                               "scenes during partial/final assembly. Disable "
-                               "to output only the extension."}),
-            },
-            "optional": {
-                "source_video": ("VIDEO", {
-                    "tooltip": "Native ComfyUI VIDEO from core Load Video or "
-                               "another VIDEO-producing loader. Its frames, "
-                               "embedded audio, and exact FPS are decoded "
-                               "directly. Connect either source_video or "
-                               "source_frames, not both."}),
-                "source_frames": ("IMAGE", {
-                    "tooltip": "Decoded IMAGE batch from VHS or another video "
-                               "loader. Set source_fps to the loader's actual "
-                               "output rate. Connect either source_frames or "
-                               "source_video, not both."}),
-                "source_audio": ("AUDIO", {
-                    "tooltip": "Optional soundtrack decoded from the existing "
-                               "video. Use it with source_frames, or connect it "
-                               "to override a native VIDEO's embedded audio. "
-                               "Its tail can seed scene 1 audio; when prepend "
-                               "is enabled it is preserved before the extension."}),
-            },
-        }
-
-    RETURN_TYPES = (EXTERNAL_CONTEXT_TYPE, "STRING")
-    RETURN_NAMES = ("external_context", "status")
-    OUTPUT_TOOLTIPS = (
-        "Typed imported-video tail for Loop Start. It contains only the small "
-        "recursive context plus verified prelude artifact paths.",
-        "Source/normalized frame counts, context duration, audio availability, "
-        "and prepend status.",
+    RETURN_NAMES = (
+        "plan", "summary", "clip_count", "width", "height", "fps", "plan_preview", "base_preview"
     )
-    FUNCTION = "prepare"
-    CATEGORY = "conditioning/minimax/contex_loop"
-    DESCRIPTION = ("Turn a native VIDEO or separately decoded IMAGE/AUDIO "
-                   "video into scene 1's visual/audio predecessor, with "
-                   "optional original-video prepend during assembly.")
+    CATEGORY = "MAGI-2/Simple Chain"
+    DESCRIPTION = "Turn a Story Director JSON plan into MAGI-2 shots with seamless binary Masked AV or clean cuts."
 
-    def prepare(self, plan, source_frames=None, source_fps=24.0,
-                prepend_original=True, source_audio=None, source_video=None):
-        source_frames, source_audio, source_fps, input_route = (
-            _resolve_video_inputs(
-                source_video, source_frames, source_audio, source_fps,
-                "H3 existing-video adapter"))
-        if torch is None or not torch.is_tensor(source_frames):
-            raise ValueError("H3 existing-video source_frames must be an IMAGE tensor.")
-        if source_frames.ndim != 4 or int(source_frames.shape[-1]) < 3:
-            raise ValueError(
-                "H3 existing-video source_frames must be "
-                "[frames,height,width,channels]; got %r." %
-                (getattr(source_frames, "shape", None),))
-        cfg = plan["compatibility"]
-        context_length = int(cfg["context_length"])
-        indices = _external_video_frame_indices(
-            int(source_frames.shape[0]), float(source_fps))
-        normalized_count = int(indices.numel())
-        if normalized_count < context_length:
-            raise ValueError(
-                "H3 existing video becomes %d frames at 24 fps, but this plan "
-                "needs at least %d context frames. Supply a longer video or "
-                "reduce context_length." % (normalized_count, context_length))
-
-        selected_indices = indices if bool(prepend_original) else indices[-context_length:]
-        selected = source_frames.index_select(
-            0, selected_indices.to(device=source_frames.device))
-        normalized = _resize(
-            selected, int(cfg["width"]), int(cfg["height"]), cfg["crop"])
-        context_frames = _tensor_cpu_clone(normalized[-context_length:])
-
-        normalized_audio = None
-        context_audio = None
-        if source_audio is not None:
-            _source_waveform, source_rate = _audio_waveform_3d(
-                source_audio, "H3 existing-video source audio")
-            normalized_samples = int(round(
-                normalized_count / float(FPS) * source_rate))
-            normalized_audio = _resample_audio_exact(
-                source_audio, source_rate, normalized_samples,
-                int(_source_waveform.shape[1]),
-                "H3 existing-video source audio")
-            configured_audio_frames = int(cfg["audio_context_length"])
-            audio_context_frames = min(
-                normalized_count, configured_audio_frames or context_length)
-            context_samples = int(round(
-                audio_context_frames / float(FPS) * source_rate))
-            context_audio = {
-                "waveform": _tensor_cpu_clone(
-                    normalized_audio["waveform"][..., -context_samples:]),
-                "sample_rate": source_rate,
-            }
-
-        external_context = {
-            "version": 1,
-            "base_plan_hash": str(plan.get("base_plan_hash") or plan["plan_hash"]),
-            "context_frames": context_frames,
-            "context_audio": context_audio,
-            "prelude": None,
-        }
-        contract = _external_context_contract(external_context)
-        external_context["context_hash"] = _fingerprint(contract)
-
-        if bool(prepend_original):
-            # The complete normalized source is needed only long enough to
-            # persist an immutable stream-copy-compatible prelude. Recursive
-            # state receives the short tail above, never this full tensor.
-            if int(normalized.shape[0]) != normalized_count:
-                raise RuntimeError(
-                    "H3 existing-video normalization produced an unexpected "
-                    "frame count.")
-            content_fingerprint = _fingerprint({
-                "frames": _tensor_fingerprint(normalized),
-                "audio": (_audio_fingerprint(normalized_audio)
-                          if normalized_audio is not None else "none"),
-                "fps": FPS,
-                "width": int(cfg["width"]),
-                "height": int(cfg["height"]),
-                "crop": cfg["crop"],
-                "crf": int(plan["segment_crf"]),
-            })
-            paths = _external_prelude_paths(plan, content_fingerprint)
-            os.makedirs(os.path.dirname(paths["video"]), exist_ok=True)
-            cached = None
-            if os.path.isfile(paths["metadata"]):
-                try:
-                    cached = _read_json(paths["metadata"])
-                except (OSError, ValueError, json.JSONDecodeError):
-                    cached = None
-            video_reusable = bool(
-                isinstance(cached, dict) and
-                cached.get("source_fingerprint") == content_fingerprint and
-                os.path.isfile(paths["video"]) and
-                str(cached.get("video_sha256") or "") ==
-                _file_sha256(paths["video"]))
-            if not video_reusable:
-                _write_segment_video(
-                    normalized, paths["video"], FPS, int(plan["segment_crf"]),
-                    metadata={
-                        "title": "Existing video before H3 extension",
-                        "comment": "Normalized 24 fps prelude for %s" %
-                                   plan["run_name"],
-                    })
-            if normalized_audio is not None:
-                audio_reusable = bool(
-                    isinstance(cached, dict) and
-                    cached.get("source_fingerprint") == content_fingerprint and
-                    os.path.isfile(paths["audio"]) and
-                    str(cached.get("audio_sha256") or "") ==
-                    _file_sha256(paths["audio"]))
-                if not audio_reusable:
-                    _save_external_audio(normalized_audio, paths["audio"])
-            prelude = {
-                "format": "h3_existing_video_prelude_v1",
-                "prepend": True,
-                "source_fingerprint": content_fingerprint,
-                "frame_count": normalized_count,
-                "fps": FPS,
-                "width": int(cfg["width"]),
-                "height": int(cfg["height"]),
-                "duration_seconds": normalized_count / float(FPS),
-                "video": _relative_output_path(paths["video"]),
-                "video_sha256": _file_sha256(paths["video"]),
-                "source_fps": float(source_fps),
-            }
-            if normalized_audio is not None:
-                prelude.update({
-                    "audio": _relative_output_path(paths["audio"]),
-                    "audio_sha256": _file_sha256(paths["audio"]),
-                    "audio_sample_rate": int(normalized_audio["sample_rate"]),
-                })
-            _atomic_json(paths["metadata"], prelude)
-            prelude["metadata"] = _relative_output_path(paths["metadata"])
-            external_context["prelude"] = prelude
-
-        status = (
-            "%s: %d source frames at %.3f fps -> %d frames at %d fps; "
-            "%d-frame (%.3fs) context; audio %s; original %s" %
-            (input_route, int(source_frames.shape[0]), float(source_fps),
-             normalized_count, FPS, context_length,
-             context_length / float(FPS),
-             "ready" if context_audio is not None else "not supplied",
-             "will be prepended" if bool(prepend_original)
-             else "will not be prepended"))
-        return (external_context, status)
-
-
-class MiniMaxH3ChainPlan:
     @classmethod
     def INPUT_TYPES(cls):
-        sample = json.dumps({
-            "shots": [
-                {"id": "intro", "prompt": "Describe the opening shot."},
-                {"id": "continuation", "prompt": "Continue the same take."},
-            ]
-        }, indent=2)
         return {
             "required": {
-                "plan_json": ("STRING", {
-                    "default": sample, "multiline": True,
-                    "dynamicPrompts": False,
-                    "tooltip": "JSON source for the visual Scene Plan editor. "
-                               "It stores the shared prompt, ordered scenes, "
-                               "optional scene lengths, steps, and seeds. Use "
-                               "Raw JSON in the editor to import or export it."}),
-                "run_name": ("STRING", {
-                    "default": "h3_chain",
-                    "tooltip": "Stable name for this chain's checkpoint folder "
-                               "under ComfyUI output/h3_chain. Keep it unchanged "
-                               "when resuming; change it to start an independent "
-                               "render without reusing old checkpoints."}),
-                "generation_fingerprint": ("STRING", {
-                    "default": "",
-                    "tooltip": "Change this tag whenever the model, VAE, global "
-                               "references, CFG, scheduler, or other external "
-                               "generation settings change. It is enforced when "
-                               "resuming checkpoints."}),
-                "width": ("INT", {
-                    "default": 960, "min": 32, "max": 4096, "step": 32,
-                    "tooltip": "Generation width for every scene. Connect the "
-                               "Plan width output to the stock Ref2VA/I2V node "
-                               "so its latent always matches the plan."}),
-                "height": ("INT", {
-                    "default": 544, "min": 32, "max": 4096, "step": 32,
-                    "tooltip": "Generation height for every scene. Connect the "
-                               "Plan height output to the stock Ref2VA/I2V node "
-                               "so its latent always matches the plan."}),
-                "context_length": (list(H3_CONTEXT_LENGTHS), {
-                    "default": 22,
-                    "tooltip": "Previous-scene frames carried into each "
-                               "continuation. In the recommended head mode they "
-                               "are regenerated at the start, then removed by "
-                               "Trim. Larger values preserve more motion but "
-                               "reduce each scene's new delivered frames."}),
-                "encode_mode": (["video", "frames"], {
-                    "default": "video",
-                    "tooltip": "video encodes the overlap as one motion-bearing "
-                               "clip and is recommended. frames encodes separate "
-                               "still anchors and is heavier."}),
-                "anchor_mode": (["head", "before"], {
-                    "default": "head",
-                    "tooltip": "head places the overlap at the beginning of the "
-                               "new clip and requires Trim; it is the tested "
-                               "default. before uses negative-time anchors and "
-                               "returns no repeated frames."}),
-                "crop": (["disabled", "center"], {
-                    "default": "disabled",
-                    "tooltip": "How saved context frames fit the generation "
-                               "canvas. disabled stretches; center preserves "
-                               "aspect ratio and center-crops."}),
-                "audio_mode": (list(AUDIO_MODES), {
-                    "default": "source_track",
-                    "tooltip": "source_track slices one external track per "
-                               "scene; generated_audio continues H3's generated "
-                               "sound through latent context; "
-                               "source_plus_timeline supplies both the source "
-                               "slice and previous generated-audio context."}),
-                "audio_context_length": ("INT", {
-                    "default": 22, "min": 0, "max": 240,
-                    "tooltip": "Previous generated-audio tail length in video "
-                               "frames. 0 follows context_length. Used only by "
-                               "generated_audio and source_plus_timeline; it is "
-                               "ignored by source_track."}),
-                "default_duration_seconds": ("FLOAT", {
-                    "default": 15.0, "min": 0.1,
-                    "max": MAX_H3_FRAMES / FPS, "step": 0.01,
-                    "tooltip": "Scene duration used when neither the scene nor "
-                               "JSON defaults specify one. It rounds UP to the "
-                               "next H3-valid 17k+5 frame length."}),
-                "default_steps": ("INT", {
-                    "default": 20, "min": 1, "max": 10000,
-                    "tooltip": "Sampler step count emitted for scenes without a "
-                               "per-scene or JSON-default steps value."}),
-                "base_seed": ("INT", {
-                    "default": 0, "min": 0, "max": MAX_SEED,
-                    "tooltip": "Base for deterministic per-scene seeds. A scene "
-                               "with its own seed overrides this derived value."}),
-                "segment_crf": ("INT", {
-                    "default": 18, "min": 0, "max": 51,
-                    "tooltip": "H.264 checkpoint quality: lower is higher "
-                               "quality and larger files. 18 is visually high "
-                               "quality; 0 is lossless and 51 is lowest quality."}),
-            }
-            ,
-            "optional": {
                 "plan_json_input": ("STRING", {
                     "forceInput": True,
-                    "tooltip": "Optional external story plan JSON. When connected, it overrides the visual editor JSON.",
+                    "tooltip": "Connect the JSON plan produced by Story Director / Compact Continuous Plan.",
+                }),
+                "width": ("INT", {"default": 896, "min": 64, "max": 4096, "step": 16}),
+                "height": ("INT", {"default": 512, "min": 64, "max": 4096, "step": 16}),
+                "fps": (list(_chain.SUPPORTED_FPS), {
+                    "default": 12.5,
+                    "tooltip": "MAGI-2 native frame rate (12.5 or 25.0 fps).",
+                }),
+                "audio_mode": (list(_chain.AUDIO_MODES), {"default": "generated_audio"}),
+                "output_name": ("STRING", {
+                    "default": "",
+                    "tooltip": "Working folder of the run. Leave empty to use <Clip Bin>/_work automatically.",
+                }),
+                "base_preview": ("BOOLEAN", {
+                    "default": True,
+                    "tooltip": "Save per-scene MP4 segments for assembly and Clip Bin.",
+                }),
+            },
+            "optional": {
+                "block_config": ("STRING", {"forceInput": True}),
+            },
+            "hidden": {"prompt": "PROMPT"},
+        }
+
+    @staticmethod
+    def _context_configuration(prompt):
+        found = []
+        if isinstance(prompt, dict):
+            for node in prompt.values():
+                if not isinstance(node, dict) or node.get("class_type") != "SimpleMagi2ChainContext":
+                    continue
+                inputs = node.get("inputs") or {}
+                found.append((
+                    str(inputs.get("context_frames", "21")),
+                    str(inputs.get("context_type", "masked_av")),
+                    str(inputs.get("audio_context_frames", "match_video")),
+                    int(inputs.get("audio_feather_ticks", 0)),
+                ))
+        unique = list(dict.fromkeys(found))
+        if len(unique) > 1:
+            raise ValueError("Found multiple Simple MAGI-2 Context nodes with different settings in one graph.")
+        return unique[0] if unique else ("21", "masked_av", "match_video", 0)
+
+    @staticmethod
+    def _composed_memory_configuration(prompt):
+        if isinstance(prompt, dict):
+            values = {
+                (node.get("inputs") or {}).get("composed_memory", "Previous Scene")
+                for node in prompt.values()
+                if isinstance(node, dict)
+                and node.get("class_type") == "SimpleMagi2ChainContext"
+                and (node.get("inputs") or {}).get("context_type") == "composed_av"
+            }
+            if "First Scene" in values:
+                return "First Scene"
+        return "Previous Scene"
+
+    @staticmethod
+    def _bin_of(prompt):
+        if isinstance(prompt, dict):
+            for node in prompt.values():
+                if isinstance(node, dict) and node.get("class_type") == "SimpleMagi2ClipBin":
+                    val = (node.get("inputs") or {}).get("bin_name")
+                    if isinstance(val, str) and val.strip():
+                        return val
+        return "Clip_Bin"
+
+    @classmethod
+    def IS_CHANGED(cls, prompt=None, **kwargs):
+        return hashlib.sha256(json.dumps(
+            (cls._context_configuration(prompt), cls._composed_memory_configuration(prompt), cls._bin_of(prompt)),
+            ensure_ascii=False, separators=(",", ":"),
+        ).encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _work_run_name(output_name: str, prompt) -> str:
+        if str(output_name or "").strip():
+            return _safe_run_name(output_name)
+        from . import clip_bin
+        name = f"{clip_bin.safe_bin_name(clip_bin.bin_from_prompt(prompt))}/{WORK_FOLDER}"
+        if name not in _work_cleared:
+            _work_cleared.add(name)
+            try:
+                path = os.path.join(clip_bin.bin_dir(clip_bin.bin_from_prompt(prompt)), WORK_FOLDER)
+                if os.path.isdir(path):
+                    shutil.rmtree(path, ignore_errors=True)
+            except Exception as exc:
+                _chain._LOG.warning("Simple MAGI-2: could not empty %s: %s", name, exc)
+        return name
+
+    @staticmethod
+    def _resolve_context(context_frames: str, context_type: str, director_mode: str) -> tuple[str, str]:
+        mode = str(director_mode or "Continuous Story")
+        req = str(context_type)
+        if req in ("clean_cut", "masked_cut"):
+            return "cut", req
+        if req in ("masked_av", "composed_av", "video"):
+            frames = "21" if context_frames == "cut" else str(context_frames)
+            if int(frames) not in MAGI2_CONTEXT_LENGTHS:
+                frames = "21"
+            return frames, req
+        return ("cut", "clean_cut") if mode == "Cinematic Cuts" else ("21", "masked_av")
+
+    @staticmethod
+    def _audio_context_value(context_frames: str, context_type: str, setting: str) -> int:
+        if context_type in ("clean_cut", "masked_cut") or setting == "off":
+            return 0
+        if setting == "match_video":
+            return 0 if context_frames == "cut" else int(context_frames)
+        return int(setting)
+
+    def build(
+        self, plan_json_input, width, height, fps, audio_mode, output_name, base_preview,
+        block_config=None, prompt=None,
+    ):
+        context_frames, context_type, audio_context_frames, audio_feather_ticks = self._context_configuration(prompt)
+        try:
+            raw_plan = json.loads(str(plan_json_input or ""))
+            director_mode = raw_plan.get("director_mode", "Continuous Story") if isinstance(raw_plan, dict) else "Continuous Story"
+        except json.JSONDecodeError:
+            director_mode = "Continuous Story"
+
+        context_frames, context_type = self._resolve_context(context_frames, context_type, director_mode)
+        audio_context = self._audio_context_value(context_frames, context_type, audio_context_frames)
+        masked_context = context_type in ("masked_av", "composed_av")
+        fps_val = float(fps)
+        # Dropping the final latent video token (4 raw frames, or 5 at 25fps) skips STILL=2 frozen frames
+        # plus 2 (or 3 at 25fps) pre-still frames; trimming those pre-still frames makes every seam exact!
+        pre_still_trim = (3 if abs(fps_val - 25.0) < 1e-3 else 2) if masked_context else 0
+
+        if context_frames == "cut":
+            planned_context = 1
+            anchor_mode = "before"
+        else:
+            planned_context = int(context_frames)
+            anchor_mode = "head"
+
+        run_name = self._work_run_name(output_name, prompt)
+        fingerprint = (
+            f"simple-magi2-chain-v1:{width}x{height}@{fps_val:g}:audio={audio_mode}:"
+            f"frames={context_frames}:type={context_type}:audio_ctx={audio_context_frames}:"
+            f"feather={audio_feather_ticks}:base_preview={int(bool(base_preview))}"
+        )
+        if context_type == "composed_av" and self._composed_memory_configuration(prompt) == "First Scene":
+            fingerprint += ":composed_memory=first_scene_v1"
+
+        result = super().build(
+            plan_json=plan_json_input,
+            run_name=run_name,
+            generation_fingerprint=fingerprint,
+            width=width,
+            height=height,
+            fps=fps_val,
+            context_length=planned_context,
+            encode_mode="video",
+            anchor_mode=anchor_mode,
+            crop="disabled",
+            audio_mode=audio_mode,
+            audio_context_length=audio_context,
+            default_duration_seconds=5.0,
+            default_steps=16,
+            base_seed=42,
+            segment_crf=18,
+            _preserve_delivered_duration=True,
+            _compensate_final_overlap_loss=False,
+            _pre_still_trim=pre_still_trim,
+        )
+        result[0]["base_preview"] = bool(base_preview)
+        result[0]["compatibility"]["base_preview"] = bool(base_preview)
+        return result + (self._format_plan_preview(result[0], context_type), bool(base_preview))
+
+    @staticmethod
+    def _format_plan_preview(plan: dict, context_type: str = "masked_av") -> str:
+        compat = plan.get("compatibility", {})
+        lines = [
+            "SIMPLE MAGI-2 CHAIN PLAN",
+            "=" * 58,
+            str(plan.get("summary", "")),
+            f"Resolution: {compat.get('width', '?')} × {compat.get('height', '?')} @ {compat.get('fps', 12.5):g} fps",
+            f"Output: {plan.get('run_name', 'magi2_chain')}",
+            f"Context mode: {context_type}",
+        ]
+        prefix = str(plan.get("prompt_prefix") or "").strip()
+        if prefix:
+            lines.extend(["", "GLOBAL INSTRUCTIONS", "-" * 58, prefix])
+        for shot in plan.get("shots", []):
+            lines.extend([
+                "",
+                f"SCENE {int(shot.get('index', 0)):02d} — {shot.get('id', '')}",
+                "-" * 58,
+                f"Empty Latent Seconds: {float(shot.get('seconds', 0.0)):.2f} s | "
+                f"Delivered: {int(shot.get('delivered_frames', 0))} frames | Steps: {int(shot.get('steps', 16))}",
+                f"Seed: {shot.get('seed', 0)}",
+                "",
+                str(shot.get("scene_prompt") or shot.get("prompt") or "").strip(),
+            ])
+        return "\n".join(lines).strip()
+
+
+class SimpleMagi2ChainLoopStart(_chain.Magi2ChainLoopStart):
+    CATEGORY = "MAGI-2/Simple Chain"
+    DESCRIPTION = "Start a new MAGI-2 chain or resume from a saved scene checkpoint."
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "plan": (_chain.PLAN_TYPE, {"tooltip": "Plan from Simple MAGI-2 Chain Plan."}),
+                "start_clip": ("INT", {"default": 1, "min": 1, "max": _chain.MAX_SHOTS}),
+            },
+            "optional": {
+                "external_context": (_chain.EXTERNAL_CONTEXT_TYPE, {
+                    "tooltip": "Prepared tail of an existing video or Clip Bin clip to continue.",
+                }),
+                "source_audio": ("AUDIO",),
+            },
+            "hidden": {"initial_state": (_chain.STATE_TYPE,)},
+        }
+
+
+class SimpleMagi2ExistingVideoContext(_chain.Magi2ChainExternalVideo):
+    CATEGORY = "MAGI-2/Simple Chain"
+
+
+class SimpleMagi2ChainCurrent(_chain.Magi2ChainCurrent):
+    CATEGORY = "MAGI-2/Simple Chain"
+
+
+class SimpleMagi2ChainContext(_chain.Magi2ChainContext):
+    CATEGORY = "MAGI-2/Simple Chain"
+    DESCRIPTION = (
+        "Carry 5, 13, 21, or 37 frames from the previous MAGI-2 scene via lossless binary "
+        "Masked AV continuation (keeping MAGI-2 Home Sampler on its fast native loop), or start on a clean cut."
+    )
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        ctx_choices = ["cut", *[str(n) for n in MAGI2_CONTEXT_LENGTHS]]
+        return {
+            "required": {
+                "state": (_chain.STATE_TYPE, {"tooltip": "State from Simple MAGI-2 Current Scene."}),
+                "conditioning": ("CONDITIONING,MAGI2_TEXT,MAGI2_COND", {
+                    "tooltip": "Encoded text from MAGI-2 Home Text Encode (or CLIP Text Encode).",
+                }),
+                "vae": ("VAE", {"tooltip": "Wan 2.2 48-channel VAE (wan2.2_vae.safetensors)."}),
+                "latent": ("LATENT", {"tooltip": "Empty AV latent from MAGI-2 Home Empty Latent."}),
+                "context_frames": (ctx_choices, {
+                    "default": "21",
+                    "tooltip": "MAGI-2 (4k+1) prefix overlap frames: 5 (2 tokens), 13 (4 tokens), 21 (6 tokens), or 37 (10 tokens).",
+                }),
+                "audio_context_frames": (["match_video", "off", *[str(n) for n in MAGI2_CONTEXT_LENGTHS]], {
+                    "default": "match_video",
+                }),
+                "context_type": (["masked_av", "composed_av", "video", "clean_cut"], {
+                    "default": "masked_av",
+                    "tooltip": (
+                        "masked_av: lossless binary-masked video+audio latent continuation (recommended). "
+                        "composed_av: 2 anchor tokens + recent tail tokens. "
+                        "video: VAE-encoded pixel tail continuation. "
+                        "clean_cut: independent shot cut with no latent overlap."
+                    ),
+                }),
+                "audio_feather_ticks": ("INT", {
+                    "default": 0, "min": 0, "max": 64, "step": 1,
+                    "tooltip": "Keep 0 (binary mask) so MAGI-2 Home Sampler runs on its fast native engine loop!",
+                }),
+            },
+            "optional": {
+                "audio_vae": ("VAE", {
+                    "tooltip": "Optional audio_vae output from 'MAGI-2 Home for KSampler' (only used when continuing an external MP4 with sound).",
+                }),
+                "composed_memory": (["Previous Scene", "First Scene"], {"default": "Previous Scene"}),
+                "keystone": ("BOOLEAN", {
+                    "default": False,
+                    "tooltip": "Lock the take's first video latent frame into index 0 of the carried prefix to prevent color/brightness drift over long chains.",
                 }),
             },
         }
 
-    RETURN_TYPES = (PLAN_TYPE, "STRING", "INT", "INT", "INT")
-    RETURN_NAMES = ("plan", "summary", "clip_count", "width", "height")
-    OUTPUT_TOOLTIPS = (
-        "Validated chain plan. Connect it to Loop Start and, for recovery, "
-        "Manifest Load.",
-        "Human-readable scene count, delivered duration, and compatibility "
-        "summary.",
-        "Number of scenes in the plan.",
-        "Validated generation width; connect to the stock H3 conditioning node.",
-        "Validated generation height; connect to the stock H3 conditioning node.",
-    )
-    FUNCTION = "build"
-    CATEGORY = "conditioning/minimax/contex_loop"
-    DESCRIPTION = ("Parse and validate a frame-exact MiniMax H3 shot plan. "
-                   "The plan computes valid lengths, overlaps, audio windows, "
-                   "seeds, and checkpoint compatibility hashes.")
+    RETURN_TYPES = ("CONDITIONING,MAGI2_TEXT,MAGI2_COND", "INT", "BOOLEAN", "LATENT")
+    RETURN_NAMES = ("conditioning", "trim_frames", "is_continuation", "latent")
 
-    def build(self, plan_json, run_name, generation_fingerprint, width, height,
-              context_length,
-              encode_mode, anchor_mode, crop, audio_mode,
-              audio_context_length, default_duration_seconds, default_steps,
-              base_seed, segment_crf, plan_json_input=None,
-              _preserve_delivered_duration=True,
-              _compensate_final_overlap_loss=False):
-        effective_plan_json = (
-            plan_json_input
-            if isinstance(plan_json_input, str) and plan_json_input.strip()
-            else plan_json
-        )
-        plan = _normalize_plan(
-            effective_plan_json, run_name, width, height, context_length, encode_mode,
-            anchor_mode, crop, audio_mode, audio_context_length,
-            default_duration_seconds, default_steps, base_seed, segment_crf,
-            generation_fingerprint,
-            preserve_delivered_duration=_preserve_delivered_duration,
-            compensate_final_overlap_loss=_compensate_final_overlap_loss)
-        return (plan, plan["summary"], len(plan["shots"]),
-                plan["compatibility"]["width"],
-                plan["compatibility"]["height"])
-
-
-class MiniMaxH3ChainScenePromptEditor:
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "plan": (PLAN_TYPE, {
-                    "tooltip": "Connect the H3 Chain Plan output. The companion "
-                               "editor modifies that Plan node's active scene "
-                               "prompt directly; this socket passes the "
-                               "validated plan through unchanged."}),
-            }
-        }
-
-    RETURN_TYPES = (PLAN_TYPE,)
-    RETURN_NAMES = ("plan",)
-    OUTPUT_TOOLTIPS = (
-        "The connected validated plan, unchanged at execution time. You may "
-        "insert this companion between Plan and Loop Start or connect it as "
-        "an editor-only branch.",
-    )
-    FUNCTION = "passthrough"
-    CATEGORY = "conditioning/minimax/contex_loop"
-    DESCRIPTION = ("Large, keyboard-friendly companion editor synchronized "
-                   "bidirectionally with each scene prompt in the connected "
-                   "H3 Chain Plan.")
-
-    def passthrough(self, plan):
-        return (plan,)
-
-
-class MiniMaxH3ChainLoopStart:
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "plan": (PLAN_TYPE, {
-                    "tooltip": "Validated output from H3 Chain Plan."}),
-                "start_clip": ("INT", {
-                    "default": 1, "min": 1, "max": MAX_SHOTS,
-                    "tooltip": "Legacy/resume scene to render next. Use 1 for "
-                               "a new chain. A non-empty scene_range overrides "
-                               "this value. "
-                               "A value above 1 loads and validates the saved "
-                               "checkpoint for the preceding scene before "
-                               "resuming."}),
-            },
-            "optional": {
-                "scene_range": ("STRING", {
-                    "default": "",
-                    "tooltip": "Inclusive contiguous scenes to generate. "
-                               "Leave blank to run from start_clip through the "
-                               "end; use 3 for only scene 3 or 3:8 for scenes "
-                               "3 through 8. A start above 1 requires the "
-                               "preceding checkpoint. Disjoint comma selections "
-                               "are rejected because they break continuity."}),
-                "source_audio": ("AUDIO", {
-                    "tooltip": "Full external soundtrack. Required by "
-                               "source_track and source_plus_timeline. Current "
-                               "Shot slices the exact window for each scene. A "
-                               "short, completely silent placeholder is padded."}),
-                "external_context": (EXTERNAL_CONTEXT_TYPE, {
-                    "tooltip": "Optional output from MiniMax H3 Existing Video "
-                               "Context. When connected, scene 1 continues from "
-                               "that video's tail and its repeated head is "
-                               "trimmed exactly like every later scene."}),
-            },
-            "hidden": {
-                "initial_state": (STATE_TYPE,),
-            },
-        }
-
-    RETURN_TYPES = (FLOW_TYPE, STATE_TYPE, "STRING")
-    RETURN_NAMES = ("flow", "state", "status")
-    OUTPUT_TOOLTIPS = (
-        "Recursion control link. Connect directly to H3 Chain Loop End's flow "
-        "input; do not route it through other nodes.",
-        "Current chain state for Current Shot and the recursive body.",
-        "Starting scene, total scene count, and resume/padding status.",
-    )
-    FUNCTION = "start"
-    CATEGORY = "conditioning/minimax/contex_loop"
-    DESCRIPTION = ("Start or resume a contiguous range of a sequential H3 "
-                   "chain. Ranges beginning above 1 load and validate the "
-                   "preceding segment checkpoint.")
+    @staticmethod
+    def _keystone_of(state):
+        keystone = state.get("keystone_latent")
+        if keystone is not None:
+            return keystone
+        segment = next((s for s in state.get("segments", []) if int(s["index"]) == 1), None)
+        if segment is None:
+            return None
+        try:
+            with safe_open(_chain._absolute_output_path(segment["checkpoint"]), framework="pt", device="cpu") as ckpt:
+                video = ckpt.get_slice("video")
+                return (video[:, :, 0:1] if len(video.get_shape()) == 5 else video[:, 0:1].unsqueeze(0)).clone()
+        except Exception as exc:
+            _chain._LOG.warning("Simple MAGI-2: keystone unavailable (%s); continuing without it.", exc)
+            return None
 
     @classmethod
-    def IS_CHANGED(cls, *args, **kwargs):
-        return float("NaN")
+    def _lock_keystone(cls, masked_latent: dict, state: dict) -> dict:
+        keystone = cls._keystone_of(state)
+        if keystone is None:
+            return masked_latent
+        import comfy.nested_tensor
+        video, audio = masked_latent["samples"].unbind()[:2]
+        keystone = keystone if keystone.ndim == 5 else keystone.unsqueeze(0)
+        if tuple(keystone.shape[1:2] + keystone.shape[3:]) != tuple(video.shape[1:2] + video.shape[3:]):
+            return masked_latent
+        result = dict(masked_latent)
+        result["_simple_magi2_keystone_real"] = video[:, :, 0:1].clone()
+        video = video.clone()
+        video[:, :, 0:1] = keystone[:, :, 0:1].to(device=video.device, dtype=video.dtype)
+        result["samples"] = comfy.nested_tensor.NestedTensor([video, audio])
+        return result
 
-    def start(self, plan, start_clip, source_audio=None, scene_range="",
-              external_context=None, initial_state=None):
-        if initial_state is None:
-            prepared_plan = _plan_with_external_context(plan, external_context)
-            prepared_plan = _plan_with_source_audio(prepared_plan, source_audio)
-            range_start, range_end = _parse_scene_range(
-                scene_range, len(prepared_plan["shots"]), start_clip)
-            state = _initial_state(
-                prepared_plan, range_start, range_end,
-                external_context=external_context if range_start == 1 else None)
-            if (range_start == 1 and prepared_plan["compatibility"]["audio_mode"]
-                    == "source_intro_generated"):
-                state["source_audio_intro"] = _slice_audio(
-                    source_audio,
-                    0.0,
-                    float(prepared_plan["compatibility"][
-                        "source_audio_intro_seconds"]),
-                )
-        else:
-            state = dict(initial_state)
-            prepared_plan = state["plan"]
-            if prepared_plan.get("base_plan_hash") != plan.get("plan_hash"):
-                raise ValueError("H3 chain plan changed during recursive execution.")
-            state["plan"] = prepared_plan
-        end_clip = int(state.get("end_clip", len(prepared_plan["shots"])))
-        status = "clip %d/%d; selected range %d:%d" % (
-            state["index"], len(prepared_plan["shots"]),
-            int(state.get("range_start", state["index"])), end_clip)
-        if state.get("resumed_from"):
-            status += "; resumed from clip %d" % state["resumed_from"]
-        if prepared_plan["compatibility"].get("source_audio_silent_padding"):
-            status += "; silent source audio will be padded to the plan duration"
-        if prepared_plan["compatibility"].get("audio_mode") == "source_intro_generated":
-            actual = float(prepared_plan["compatibility"].get(
-                "source_audio_intro_seconds", 0.0))
-            target = float(prepared_plan["compatibility"].get(
-                "source_audio_intro_target_seconds", actual))
-            status += "; audio intro %.3fs (automatic target %.3fs)" % (
-                actual, target)
-        if prepared_plan["compatibility"].get("external_context_hash"):
-            status += "; scene 1 extends imported video"
-            if isinstance(prepared_plan.get("prelude"), dict):
-                status += "; original video will be prepended"
-        return ("h3_chain", state, status)
+    @staticmethod
+    def _first_scene_memory(state: dict):
+        segment = next((s for s in state.get("segments", []) if int(s["index"]) == 1), None)
+        if segment is None:
+            return None
+        path = _chain._absolute_output_path(segment["checkpoint"])
+        head = max(0, int(segment["raw_frames"]) - int(segment["delivered_frames"]))
+        with safe_open(path, framework="pt", device="cpu") as ckpt:
+            video = ckpt.get_slice("video")
+            shape = video.get_shape()
+            usable = (shape[2] if len(shape) == 5 else shape[1]) - 1
+            start = composed_memory_start(usable, head)
+            if start is None:
+                return None
+            return (video[:, :, start:start + 2] if len(shape) == 5 else video[:, start:start + 2].unsqueeze(0)).clone()
 
-
-class MiniMaxH3ChainCurrent:
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "state": (STATE_TYPE, {
-                    "tooltip": "Current state from H3 Chain Loop Start."}),
-            },
-            "optional": {
-                "source_audio": ("AUDIO", {
-                    "tooltip": "The same full source track connected to Loop "
-                               "Start. It is sliced frame-exactly for the current "
-                               "scene in source-track modes."}),
-            },
-        }
-
-    RETURN_TYPES = (STATE_TYPE, "INT", "INT", "STRING", "STRING", "INT",
-                    "INT", "INT", "INT", "INT", "FLOAT", "FLOAT",
-                    "AUDIO", "STRING")
-    RETURN_NAMES = ("state", "clip_index", "clip_count", "shot_id", "prompt",
-                    "noise_seed", "length", "steps", "width", "height",
-                    "audio_start", "audio_duration", "source_audio_slice",
-                    "status")
-    OUTPUT_TOOLTIPS = (
-        "Unchanged current state for Chain Context, Segment Save, Review, and "
-        "Loop End.",
-        "One-based scene number currently being generated.",
-        "Total scenes in the plan.",
-        "Stable scene identifier used in checkpoints and status messages.",
-        "Shared prompt followed by the current scene prompt. Connect to the "
-        "stock H3 conditioning node's prompt input.",
-        "Resolved unsigned 64-bit seed for the current scene. Connect to the "
-        "sampler noise seed.",
-        "H3-valid RAW frame count, including the repeated head overlap on "
-        "continuations. Connect to the stock H3 conditioning node's length.",
-        "Resolved sampler steps for this scene.",
-        "Plan generation width.",
-        "Plan generation height.",
-        "Start time in seconds of this scene's extension-track window. For an "
-        "imported-video scene 1, its separate context lead precedes this time.",
-        "Raw conditioning-audio duration in seconds, including any imported "
-        "scene 1 context lead.",
-        "Frame-exact current source-audio window for Ref2VA. It is empty in "
-        "generated_audio mode.",
-        "Current scene timing, delivered frames, source window, and seed.",
-    )
-    FUNCTION = "current"
-    CATEGORY = "conditioning/minimax/contex_loop"
-    DESCRIPTION = ("Expose the current shot's prompt, seed, dimensions, valid "
-                   "length, steps, and frame-exact source-audio window.")
-
-    def current(self, state, source_audio=None):
+    def apply(
+        self, state, conditioning, vae, latent, context_frames="21",
+        audio_context_frames="match_video", context_type="masked_av",
+        audio_feather_ticks=0, audio_vae=None, composed_memory="Previous Scene", keystone=False,
+    ):
         plan = state["plan"]
+        fps = _chain._fps_of(plan)
+        director_mode = str(plan.get("director_mode") or "Continuous Story")
+        context_frames, context_type = SimpleMagi2ChainPlan._resolve_context(
+            context_frames, context_type, director_mode
+        )
         index = int(state["index"])
-        shot = plan["shots"][index - 1]
-        mode = plan["compatibility"]["audio_mode"]
-        audio_slice = None
-        if mode in ("source_track", "source_plus_timeline"):
-            _validate_source_audio_hash(
-                plan["compatibility"], source_audio, "H3 Chain Current Shot")
-            external_lead = int(shot.get("external_context_frames", 0))
-            if index == 1 and external_lead > 0:
-                audio_slice = _slice_audio_after_external_context(
-                    source_audio, state.get("previous_audio"),
-                    int(shot["raw_frames"]), external_lead,
-                    pad_silence=bool(plan["compatibility"].get(
-                        "source_audio_silent_padding")))
-            else:
-                audio_slice = _slice_audio(
-                    source_audio, shot["audio_start_seconds"],
-                    shot["audio_duration_seconds"],
-                    pad_silence=bool(plan["compatibility"].get(
-                        "source_audio_silent_padding")))
-        elif mode == "source_intro_generated":
-            if index == 1:
-                audio_slice = state.get("source_audio_intro")
-                if audio_slice is None:
-                    raise ValueError("H3 Chain Current Shot is missing its audio intro.")
-        external_lead = int(shot.get("external_context_frames", 0))
-        if mode == "source_intro_generated":
-            intro = float(plan["compatibility"].get(
-                "source_audio_intro_seconds", 2.0))
-            audio_status = (
-                "source intro 0..%.3fs, then H3 generated audio" % intro
-                if index == 1 else "H3 generated audio continuation"
-            )
-        elif index == 1 and external_lead > 0:
-            audio_status = "imported lead %.3fs + song 0..%.3fs" % (
-                external_lead / float(FPS),
-                int(shot["delivered_frames"]) / float(FPS))
-        else:
-            audio_status = "song %.3f..%.3fs" % (
-                shot["audio_start_seconds"],
-                shot["audio_start_seconds"] + shot["audio_duration_seconds"])
-        status = ("clip %d/%d %s; raw=%df delivered=%df; %s; seed=%d" %
-                  (index, len(plan["shots"]), shot["id"], shot["raw_frames"],
-                   shot["delivered_frames"], audio_status, shot["seed"]))
-        cfg = plan["compatibility"]
-        return (state, index, len(plan["shots"]), shot["id"], shot["prompt"],
-                shot["seed"], shot["raw_frames"], shot["steps"], cfg["width"],
-                cfg["height"], shot["audio_start_seconds"],
-                shot["audio_duration_seconds"], audio_slice, status)
-
-
-class MiniMaxH3ChainContext:
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "state": (STATE_TYPE, {
-                    "tooltip": "Current state from H3 Chain Current Shot."}),
-                "conditioning": ("CONDITIONING", {
-                    "tooltip": "Conditioning from the stock MiniMax H3 "
-                               "Ref2VA/I2V node. Scene 1 passes through without "
-                               "motion context; later scenes receive the saved "
-                               "continuation context."}),
-                "vae": ("VAE", {
-                    "tooltip": "MiniMax H3 video VAE used to encode saved "
-                               "context frames for continuation scenes."}),
-                "latent": ("LATENT", {
-                    "tooltip": "The CURRENT scene's empty AV latent from the "
-                               "stock H3 conditioning node."}),
-            },
-            "optional": {
-                "audio_vae": ("VAE", {
-                    "tooltip": "H3 audio VAE used only when scene 1 continues "
-                               "from imported video audio. Later loop scenes "
-                               "reuse their saved AV latent directly. It may be "
-                               "left disconnected for visual-only context or "
-                               "source_track mode."}),
-            }
-        }
-
-    RETURN_TYPES = ("CONDITIONING", "INT", "BOOLEAN")
-    RETURN_NAMES = ("conditioning", "trim_frames", "is_continuation")
-    OUTPUT_TOOLTIPS = (
-        "Conditioning ready for the H3 guider/sampler: scene 1 passes through "
-        "unless Existing Video Context seeds it; later scenes always continue.",
-        "Repeated leading frames to remove after decoding. Connect to "
-        "MiniMax H3 Contex Loop Trim.",
-        "True for resumed/continued scenes, false for the first scene.",
-    )
-    FUNCTION = "apply"
-    CATEGORY = "conditioning/minimax/contex_loop"
-    DESCRIPTION = ("Apply H3 Motion Context to every continuation, including "
-                   "scene 1 when Existing Video Context is connected.")
-
-    def apply(self, state, conditioning, vae, latent, audio_vae=None):
-        index = int(state["index"])
+        current_shot = plan["shots"][index - 1]
+        planned_trim = max(0, int(current_shot["raw_frames"]) - int(current_shot["delivered_frames"]))
+        pre_still_trim = int(plan["compatibility"].get("pre_still_trim", 0))
         external_first = index == 1 and bool(state.get("external_context"))
+
+        if context_type in ("masked_av", "composed_av") and external_first:
+            exact = state.get("previous_latent")
+            if exact is not None and _latent_fits(exact, latent):
+                context_type = "masked_av"
+            else:
+                state = dict(state, previous_latent=None)
+                context_type = "video"
+
         if index == 1 and not external_first:
-            return (_prepare_native_guide_conditioning(conditioning), 0, False)
+            return conditioning, _SplitTrim(0, planned_trim), False, latent
+
+        if context_type == "clean_cut" or context_frames == "cut":
+            return conditioning, _SplitTrim(0, planned_trim), False, latent
+
+        if context_type in ("masked_av", "composed_av"):
+            previous_latent = state.get("previous_latent")
+            if previous_latent is None:
+                raise ValueError("Masked AV Continuation has no previous sampled MAGI-2 latent.")
+            req_frames = int(context_frames)
+            if context_type == "composed_av":
+                prev_shot = plan["shots"][index - 2]
+                prev_head = max(0, int(prev_shot["raw_frames"]) - int(prev_shot["delivered_frames"]) - pre_still_trim)
+                memory = self._first_scene_memory(state) if (composed_memory == "First Scene" and index > 2) else None
+                previous_latent = compose_previous_av_context(
+                    previous_latent, prev_head, memory, context_frames=req_frames
+                )
+            masked_latent, head_trim, _ = apply_masked_av_continuation(
+                latent, previous_latent, context_frames=req_frames,
+                fps=fps, audio_feather_ticks=audio_feather_ticks, drop_still_token=True,
+            )
+            if keystone:
+                masked_latent = self._lock_keystone(masked_latent, state)
+            tail_trim = max(0, planned_trim - int(head_trim))
+            return conditioning, _SplitTrim(int(head_trim), tail_trim), True, masked_latent
+
+        # VAE-encoded pixel tail path (e.g. external imported MP4 without .magi2ctx.safetensors)
         previous_frames = state.get("previous_frames")
         if previous_frames is None:
-            raise ValueError("H3 chain continuation has no previous frame checkpoint.")
-        plan = state["plan"]
-        cfg = plan["compatibility"]
-        use_latent_audio = cfg["audio_mode"] in (
-            "generated_audio", "source_plus_timeline", "source_intro_generated")
-        previous_latent = state.get("previous_latent") if use_latent_audio else None
-        previous_audio = (state.get("previous_audio")
-                          if use_latent_audio and external_first else None)
-        if (use_latent_audio and previous_latent is None
-                and previous_audio is None and not external_first):
-            raise ValueError("H3 chain continuation has no previous AV latent.")
-        out, trim = MiniMaxH3MotionContext().apply(
+            raise ValueError("Simple MAGI-2 context has no previous scene frames.")
+        req_audio = SimpleMagi2ChainPlan._audio_context_value(context_frames, context_type, audio_context_frames)
+        cond, head_trim, out_latent = _context.Magi2MotionContext().apply(
             conditioning=conditioning,
             vae=vae,
             latent=latent,
             context_frames=previous_frames,
-            context_length=cfg["context_length"],
-            encode_mode=cfg["encode_mode"],
-            anchor_mode=cfg["anchor_mode"],
-            crop=cfg["crop"],
-            audio_context_length=cfg["audio_context_length"],
-            audio_mode="timeline",
-            context_latent=previous_latent,
+            context_length=int(context_frames),
+            crop=plan["compatibility"]["crop"],
+            fps=fps,
+            audio_context_length=req_audio,
+            context_latent=state.get("previous_latent"),
             audio_vae=audio_vae,
-            context_audio=previous_audio,
+            context_audio=state.get("previous_audio") if external_first else None,
         )
-        return (out, trim, True)
+        tail_trim = max(0, planned_trim - int(head_trim))
+        return cond, _SplitTrim(int(head_trim), tail_trim), True, out_latent
 
 
-class MiniMaxH3ChainSegmentSave:
+class SimpleMagi2BaseContextDecode:
+    """Optional video-only tail decoder using Wan 2.2 VAE."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"state": (_chain.STATE_TYPE,), "samples": ("LATENT",), "vae": ("VAE",)}}
+
+    RETURN_TYPES = ("IMAGE", "STRING")
+    RETURN_NAMES = ("images", "status")
+    FUNCTION = "decode"
+    CATEGORY = "MAGI-2/Simple Chain"
+
+    def decode(self, state, samples, vae):
+        video = _context._streams_from_latent(samples)[0]
+        context_frames = int(state["plan"]["compatibility"]["context_length"])
+        full = bool(state["plan"].get("base_preview", True))
+        tokens = latent_steps_for_frames(context_frames) + 1
+        selected = video if full else video[:, :, -min(int(video.shape[2]), tokens):].contiguous()
+        images = vae.decode(selected)
+        if images.ndim == 5:
+            images = images.reshape(-1, *images.shape[-3:])
+        if int(samples.get("magi2_still", STILL_FRAMES)) > 0 and int(images.shape[0]) > STILL_FRAMES:
+            images = images[:-int(samples.get("magi2_still", STILL_FRAMES))]
+        if not full:
+            images = images[-context_frames:]
+        return images, f"Decoded {'full scene' if full else 'context tail'}: {int(images.shape[0])} frames"
+
+
+class SimpleMagi2LoopTrim(_context.Magi2LoopTrim):
+    CATEGORY = "MAGI-2/Simple Chain"
+
     @classmethod
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "state": (STATE_TYPE, {
-                    "tooltip": "Current state from H3 Chain Current Shot."}),
-                "images": ("IMAGE", {
-                    "tooltip": "Delivered images AFTER MiniMax H3 Contex "
-                               "Loop Trim. "
-                               "The frame count must exactly match this scene's "
-                               "planned delivered length."}),
-                "sampled_latent": ("LATENT", {
-                    "tooltip": "Raw sampler output for the current scene, "
-                               "before VAE decoding. Its compact AV streams are "
-                               "saved for checkpoint resume and audio context."}),
+                "images": ("IMAGE", {"tooltip": "Decoded frames from MAGI-2 Home Decode (with drop_last_frames=True)."}),
+                "trim_frames": ("INT", {"default": 0, "min": 0, "max": 4096}),
             },
             "optional": {
-                "audio": ("AUDIO", {
-                    "tooltip": "Delivered decoded audio AFTER MiniMax H3 "
-                               "Contex Loop Trim with match_tail enabled. "
-                               "Required for "
-                               "generated_audio and synchronized review."}),
-                "delivery_images": ("IMAGE", {
-                    "tooltip": "Optional refined frames AFTER the same trim. Saved to video; base images and latents remain the continuation checkpoint."}),
-                "show_preview": ("BOOLEAN", {
-                    "default": False,
-                    "tooltip": "Display the saved scene itself, with audio when connected. No second video encode or review pause."}),
-            },
-            "hidden": {
-                "prompt": "PROMPT",
-                "extra_pnginfo": "EXTRA_PNGINFO",
+                "audio": ("AUDIO", {"tooltip": "Decoded audio from MAGI-2 Home Decode."}),
+                "state": (_chain.STATE_TYPE, {"tooltip": "Connect Current Scene state to auto-lock to the plan's fps (12.5 or 25.0)."}),
+                "fps": ("FLOAT", {"default": 12.5, "min": 1.0, "max": 120.0, "step": 0.5}),
             },
         }
 
-    RETURN_TYPES = (SEGMENT_TYPE, "STRING")
-    RETURN_NAMES = ("segment", "status")
-    OUTPUT_TOOLTIPS = (
-        "Persisted scene record for Review Gate and Loop End.",
-        "Saved scene number, video/checkpoint paths, frame count, and duration.",
-    )
-    FUNCTION = "save"
-    OUTPUT_NODE = True
-    CATEGORY = "conditioning/minimax/contex_loop"
-    DESCRIPTION = ("Immediately save one delivered H3 clip as an H.264 segment "
-                   "plus a safetensors resume checkpoint, exact prompt metadata, "
-                   "and workflow recovery sidecars.")
+    def trim(self, images, trim_frames, audio=None, state=None, fps=12.5):
+        head_trim = int(getattr(trim_frames, "head", int(trim_frames)))
+        tail_trim = int(getattr(trim_frames, "tail", 0))
+        plan = state["plan"] if isinstance(state, dict) else None
+        effective_fps = _chain._fps_of(plan, fallback=fps)
+
+        total = int(images.shape[0])
+        if head_trim + tail_trim >= total:
+            raise ValueError(
+                f"Simple MAGI-2 split trim would remove the entire clip "
+                f"(head={head_trim}, tail={tail_trim}, total={total})."
+            )
+        end_idx = total - tail_trim if tail_trim > 0 else total
+        out_images = images[head_trim:end_idx]
+
+        out_audio = audio
+        if audio is not None:
+            waveform = audio["waveform"]
+            sr = int(audio["sample_rate"])
+            head_samples = int(round((head_trim / effective_fps) * sr))
+            wanted = int(round((int(out_images.shape[0]) / effective_fps) * sr))
+            available = waveform[..., head_samples:]
+            if int(available.shape[-1]) >= wanted:
+                delivered_wf = available[..., :wanted]
+            else:
+                delivered_wf = F.pad(available, (0, wanted - int(available.shape[-1])))
+            out_audio = {"waveform": delivered_wf, "sample_rate": sr}
+        return out_images, out_audio
+
+
+class SimpleMagi2ChainSegmentSave(_chain.Magi2ChainSegmentSave):
+    CATEGORY = "MAGI-2/Simple Chain"
+
+
+class SimpleMagi2ChainLoopEnd(_chain.Magi2ChainLoopEnd):
+    CATEGORY = "MAGI-2/Simple Chain"
+
+
+class SimpleMagi2ChainAssemble(_chain.Magi2ChainAssemble):
+    CATEGORY = "MAGI-2/Simple Chain"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "manifest": (_chain.MANIFEST_TYPE,),
+                "filename": ("STRING", {"default": "%date:yyyy-MM-dd%"}),
+                "save_output": ("BOOLEAN", {"default": True}),
+            },
+            "optional": {
+                "source_audio": ("AUDIO",),
+                "preserve_recovery": ("BOOLEAN", {"default": False}),
+                "use_video_audio": ("BOOLEAN", {"default": False}),
+            },
+            "hidden": {"prompt": "PROMPT", "unique_id": "UNIQUE_ID"},
+        }
 
     @staticmethod
-    def _encode_scene_preview(prompt: Any) -> bool:
-        """Return false only for an explicitly configured latent-only graph."""
-        if not isinstance(prompt, dict):
-            return True
-        preview_flags = []
-        assembly_flags = []
-        for node in prompt.values():
-            if not isinstance(node, dict):
-                continue
-            class_type = str(node.get("class_type") or "")
-            inputs = node.get("inputs") or {}
-            if not isinstance(inputs, dict):
-                continue
-            if class_type == "SimpleH3BasePreview":
-                preview_flags.append(bool(inputs.get("show_scene_previews", True)))
-            elif class_type == "SimpleH3BasePreviewAssemble":
-                assembly_flags.append(bool(inputs.get("assemble_base_video", True)))
-        # Missing controls preserve the historical safe behavior. Skipping the
-        # MP4 is allowed only when both downstream consumers explicitly opt out.
-        return not (
-            preview_flags and assembly_flags and
-            not any(preview_flags) and not any(assembly_flags)
-        )
+    def _temporary_preview_path(manifest: dict) -> str:
+        output_root = os.path.abspath(folder_paths.get_output_directory())
+        run_name = _safe_run_name(manifest.get("run_name", "magi2_chain"))
+        preview_dir = os.path.abspath(os.path.join(output_root, run_name, "previews", "base"))
+        os.makedirs(preview_dir, exist_ok=True)
+        for name in os.listdir(preview_dir):
+            if name.startswith("temporary_base_preview."):
+                _chain._safe_unlink(os.path.join(preview_dir, name))
+        return os.path.join(preview_dir, f"temporary_base_preview.{uuid.uuid4().hex}.mp4")
 
-    @classmethod
-    def IS_CHANGED(cls, *args, **kwargs):
-        return float("NaN")
+    @staticmethod
+    def _remove_completed_run(manifest: dict, keep_path: str | None = None):
+        output_root = os.path.abspath(folder_paths.get_output_directory())
+        run_name = _safe_run_name(manifest.get("run_name", "magi2_chain"))
+        run_dir = os.path.abspath(os.path.join(output_root, run_name))
+        retained = {os.path.abspath(keep_path)} if keep_path else set()
 
-    def save(self, state, images, sampled_latent, audio=None, prompt=None,
-             extra_pnginfo=None, delivery_images=None, show_preview=False):
-        if _st_save is None:
-            raise RuntimeError("safetensors is required for H3 chain checkpoints.")
-        plan = state["plan"]
-        index = int(state["index"])
-        shot = plan["shots"][index - 1]
-        actual_frames = int(images.shape[0])
-        expected_frames = int(shot["delivered_frames"])
-        if delivery_images is not None and int(delivery_images.shape[0]) != expected_frames:
-            raise ValueError("Refined delivery frames must match the planned trimmed scene length.")
-        base_preview = bool(plan.get("base_preview", True))
-        expected_images = (
-            expected_frames if base_preview else
-            int(plan["compatibility"]["context_length"])
-        )
-        if actual_frames != expected_images:
-            raise ValueError(
-                "H3 chain clip %d supplied %d decoded frames; expected %d for "
-                "base_preview=%s. Wire the video latent through Simple H3 Base "
-                "Context Decode and Simple H3 Trim." %
-                (index, actual_frames, expected_images, base_preview))
-
-        mode = plan["compatibility"]["audio_mode"]
-        if mode in ("generated_audio", "source_intro_generated") and audio is None:
-            raise ValueError(
-                "H3 chain generated-audio mode requires decoded audio on Segment "
-                "Save. Wire it through MiniMax H3 Contex Loop Trim first.")
-        compact = _compact_latent(sampled_latent)
-        context_length = int(plan["compatibility"]["context_length"])
-        context_frames = _tensor_cpu_clone(images[-context_length:])
-        parts = compact["samples"]
-        tensors = {
-            "context_frames": context_frames,
-            "video": parts[0],
-            "audio": parts[1],
-        }
-        refined_latent = sampled_latent.get("_simple_h3_refined_latent")
-        if isinstance(refined_latent, dict):
-            refined_parts = _compact_latent(refined_latent)["samples"]
-            tensors["refined_video"] = refined_parts[0]
-            tensors["refined_audio"] = refined_parts[1]
-        sample_rate = 0
-        if audio is not None:
-            if mode == "source_track":
-                source_waveform, source_rate = _validate_audio(
-                    audio, "H3 chain clip %d source audio" % index)
-                wanted_samples = int(round(
-                    expected_frames / float(FPS) * source_rate))
-                if int(source_waveform.shape[-1]) >= wanted_samples:
-                    source_waveform = source_waveform[..., :wanted_samples]
-                else:
-                    source_waveform = F.pad(
-                        source_waveform,
-                        (0, wanted_samples - int(source_waveform.shape[-1])),
-                    )
-                audio = dict(audio)
-                audio["waveform"] = source_waveform.contiguous()
-                audio["sample_rate"] = source_rate
-            waveform, sample_rate = _validate_audio(
-                audio, "H3 chain clip %d delivered audio" % index,
-                expected_frames=expected_frames)
-            tensors["delivered_audio"] = _tensor_cpu_clone(waveform)
-            fingerprint = str(
-                plan.get("compatibility", {}).get("generation_fingerprint") or ""
-            )
-            if any(f"type={mode}" in fingerprint for mode in ("masked_av", "transfer_av", "composed_av")):
-                raw_waveform = audio.get("_simple_h3_raw_waveform")
-                raw_audio_frames = int(
-                    audio.get("_simple_h3_raw_frames", shot["raw_frames"])
-                )
-                if raw_waveform is None:
-                    raise ValueError(
-                        "Simple H3 masked_av requires audio from Simple H3 Trim "
-                        "so its protected overlap can be retained."
-                    )
-                if raw_audio_frames != int(shot["raw_frames"]):
-                    raise ValueError(
-                        "Simple H3 masked_av raw audio reports %d frames; expected %d."
-                        % (raw_audio_frames, int(shot["raw_frames"]))
-                    )
-                expected_raw_samples = int(round(
-                    raw_audio_frames / float(FPS) * sample_rate
-                ))
-                if int(raw_waveform.shape[-1]) != expected_raw_samples:
-                    raise ValueError(
-                        "Simple H3 masked_av raw audio has %d samples; expected %d."
-                        % (int(raw_waveform.shape[-1]), expected_raw_samples)
-                    )
-                tensors["masked_raw_audio"] = _tensor_cpu_clone(raw_waveform)
-
-        paths = _artifact_paths(plan, index)
-        encode_scene_preview = bool(plan.get(
-            "base_preview", self._encode_scene_preview(prompt)
-        )) or delivery_images is not None
-        if encode_scene_preview:
-            os.makedirs(os.path.dirname(paths["segment"]), exist_ok=True)
-        elif index == 1:
-            _LOG.warning(
-                "H3 Chain scene 1 is saved latent-only (base_preview=false and no delivery_images): "
-                "the final Assemble needs scene videos, so connect delivery_images or set base_preview=true.")
-        os.makedirs(os.path.dirname(paths["checkpoint"]), exist_ok=True)
-        archives = _write_run_archives(plan, prompt, extra_pnginfo)
-        previous_metadata = None
-        if os.path.isfile(paths["metadata"]):
-            try:
-                previous_metadata = _read_json(paths["metadata"])
-            except (OSError, ValueError, json.JSONDecodeError) as exc:
-                _LOG.warning("H3 Chain is replacing unreadable clip %d metadata: %s",
-                             index, exc)
-
-        transaction = uuid.uuid4().hex
-        published_segment = (
-            _versioned_path(paths["segment"], transaction)
-            if encode_scene_preview else None
-        )
-        published_checkpoint = _versioned_path(paths["checkpoint"], transaction)
-        published_prompt = os.path.splitext(
-            published_segment or published_checkpoint
-        )[0] + ".prompt.txt"
-        checkpoint_tmp = "%s.%s.tmp" % (published_checkpoint, uuid.uuid4().hex)
-        committed = False
-        try:
-            video_metadata = _archive_media_metadata(archives)
-            video_metadata.update({
-                "title": "H3 scene %d - %s" % (index, shot["id"]),
-                "comment": shot["prompt"],
-                "description": shot.get("scene_prompt", ""),
-                "synopsis": shot["prompt_hash"],
-                "h3_prompt": shot["prompt"],
-                "h3_seed": str(shot["seed"]),
-            })
-            if published_segment is not None:
-                _write_segment_video(
-                    delivery_images if delivery_images is not None else images,
-                    published_segment, FPS, plan["segment_crf"],
-                    metadata=video_metadata)
-                if show_preview and audio is not None:
-                    muxed_segment = published_segment + ".muxed.mp4"
-                    try:
-                        _pyav_mux_audio(published_segment, audio, muxed_segment, 256, expected_frames)
-                        os.replace(muxed_segment, published_segment)
-                    finally:
-                        _safe_unlink(muxed_segment)
-            _atomic_text(published_prompt, shot["prompt"])
-            _st_save(tensors, checkpoint_tmp, metadata={
-                "format": "h3_chain_checkpoint_v3",
-                "index": str(index),
-                "history_hash": _history_hash(plan, index),
-                "prompt_prefix": str(plan.get("prompt_prefix") or ""),
-                "scene_prompt": str(shot.get("scene_prompt") or ""),
-                "prompt": str(shot["prompt"]),
-                "prompt_hash": str(shot["prompt_hash"]),
-                "seed": str(shot["seed"]),
-                "sample_rate": str(sample_rate),
-            })
-            os.replace(checkpoint_tmp, published_checkpoint)
-
-            segment = {
-                "index": index,
-                "id": shot["id"],
-                "checkpoint": _relative_output_path(published_checkpoint),
-                "metadata": _relative_output_path(paths["metadata"]),
-                "prompt_file": _relative_output_path(published_prompt),
-                "raw_frames": shot["raw_frames"],
-                "delivered_frames": shot["delivered_frames"],
-                "history_hash": _history_hash(plan, index),
-                **_prompt_fields(plan, index),
-                "archives": archives,
-                "seed": shot["seed"],
-                "steps": shot["steps"],
-                "sample_rate": sample_rate,
-                "checkpoint_sha256": _file_sha256(published_checkpoint),
-                "prompt_file_sha256": _file_sha256(published_prompt),
-            }
-            if published_segment is not None:
-                segment["segment"] = _relative_output_path(published_segment)
-                segment["segment_sha256"] = _file_sha256(published_segment)
-                if show_preview and audio is not None:
-                    segment["embedded_audio"] = True
-            metadata = {
-                "format": "h3_chain_segment_v3",
-                "run_name": plan["run_name"],
-                "plan_hash": plan["plan_hash"],
-                "history_hash": segment["history_hash"],
-                "compatibility": plan["compatibility"],
-                "archives": archives,
-                "segment": segment,
-            }
-            # This metadata replacement is the transaction's commit point. Until
-            # it succeeds, resume keeps referencing the previous immutable pair.
-            _atomic_json(paths["metadata"], metadata)
-            committed = True
-        finally:
-            _safe_unlink(checkpoint_tmp)
-            if not committed:
-                if published_segment is not None:
-                    _safe_unlink(published_segment)
-                _safe_unlink(published_checkpoint)
-                _safe_unlink(published_prompt)
-
-        _cleanup_previous_artifacts(
-            plan, index, previous_metadata,
-            {value for value in (
-                published_segment, published_checkpoint, published_prompt
-            ) if value})
-        if published_segment is None:
-            status = (
-                "saved latent-only clip %d/%d: checkpoint %s; base MP4 preview disabled"
-                % (index, len(plan["shots"]), published_checkpoint)
-            )
-        else:
-            status = ("saved clip %d/%d: %s + checkpoint %s" %
-                      (index, len(plan["shots"]), published_segment,
-                       published_checkpoint))
-        _LOG.info("H3 Chain %s", status)
-        ui = {"text": [status]}
-        if show_preview and published_segment is not None:
-            ui["videos"] = [_video_output_item(published_segment)]
-        return {"ui": ui, "result": (segment, status)}
-
-
-def _review_video(plan: dict[str, Any], segment: dict[str, Any],
-                  audio: dict[str, Any] | None) -> tuple[dict[str, str], bool, str]:
-    source = _absolute_output_path(segment["segment"])
-    relative_source = _relative_output_path(source)
-    if audio is None:
-        return ({
-            "filename": os.path.basename(relative_source),
-            "subfolder": os.path.dirname(relative_source),
-            "type": "output",
-        }, bool(segment.get("embedded_audio")), (
-            "Using the accumulated preview's embedded audio."
-            if segment.get("embedded_audio") else
-            "No audio is connected; this review is silent."
-        ))
-
-    expected_frames = int(segment["delivered_frames"])
-    # Review playback is a convenience and must not reject an otherwise valid
-    # saved scene for a sub-frame decoder rounding difference.  Fit a private
-    # preview copy to the exact video clock; never mutate the delivered audio
-    # or checkpoint used by the chain itself.
-    waveform, sample_rate = _validate_audio(audio, "Simple H3 Review audio")
-    expected_samples = int(round(
-        expected_frames / float(FPS) * sample_rate))
-    supplied_samples = int(waveform.shape[-1])
-    if supplied_samples != expected_samples:
-        preview_audio = _pad_audio_to_samples(
-            {"waveform": waveform, "sample_rate": sample_rate},
-            expected_samples, "Simple H3 Review audio")
-        waveform = preview_audio["waveform"]
-        difference = supplied_samples - expected_samples
-        _LOG.info(
-            "Simple H3 Review fitted audio by %+d samples (%d -> %d at %d Hz) "
-            "for %d frames; saved media remains unchanged",
-            -difference, supplied_samples, expected_samples, sample_rate,
-            expected_frames)
-    audio_value = {"waveform": waveform, "sample_rate": sample_rate}
-    audio_hash = _audio_fingerprint(audio_value)
-    video_hash = str(segment.get("segment_sha256") or _file_sha256(source))
-    index = int(segment["index"])
-    review_dir = os.path.join(_run_dir(plan), "reviews")
-    os.makedirs(review_dir, exist_ok=True)
-    name = "clip_%04d.%s.%s.review.mp4" % (
-        index, video_hash[:12], audio_hash[:12])
-    review_path = os.path.join(review_dir, name)
-
-    if not os.path.isfile(review_path):
-        ffmpeg = shutil.which("ffmpeg")
-        transaction = uuid.uuid4().hex
-        wav_tmp = os.path.join(review_dir, ".review.%s.wav" % transaction)
-        video_tmp = os.path.join(review_dir, ".review.%s.mp4" % transaction)
-        try:
-            if ffmpeg:
-                _write_wav(audio_value, wav_tmp)
-                _run_ffmpeg([
-                    ffmpeg, "-y", "-i", source, "-i", wav_tmp,
-                    "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
-                    "-c:a", "aac", "-b:a", "192k",
-                    "-t", "%.9f" % (expected_frames / float(FPS)),
-                    "-movflags", "+faststart", video_tmp,
-                ], timeout_seconds=60.0)
-            else:
-                _LOG.warning(
-                    "H3 Chain ffmpeg executable not found; preparing review "
-                    "audio with the built-in PyAV fallback")
-                _pyav_mux_audio(
-                    source, audio_value, video_tmp, 192, expected_frames)
-            os.replace(video_tmp, review_path)
-        finally:
-            _safe_unlink(wav_tmp)
-            _safe_unlink(video_tmp)
-
-        prefix = "clip_%04d." % index
-        for filename in os.listdir(review_dir):
-            if (filename != name and filename.startswith(prefix) and
-                    filename.endswith(".review.mp4")):
-                _safe_unlink(os.path.join(review_dir, filename))
-
-    return (_video_output_item(review_path), True, "")
-
-
-def _review_display_id(unique_id: Any, dynprompt: Any) -> str:
-    execution_id = str(unique_id)
-    if dynprompt is not None:
-        try:
-            return str(dynprompt.get_display_node_id(execution_id))
-        except Exception:
-            pass
-    return execution_id
-
-
-def _review_timeout_seconds(minutes: Any) -> float:
-    value = float(minutes)
-    if not math.isfinite(value) or value < 0:
-        raise ValueError("H3 review timeout must be a finite non-negative value.")
-    return min(1440.0, value) * 60.0
-
-
-async def _await_review_decision(future: asyncio.Future,
-                                 timeout_seconds: float) -> dict[str, Any]:
-    """Wait with a heartbeat so cross-thread HTTP decisions always wake up.
-
-    ComfyUI executes prompts on a worker thread and serves HTTP on another
-    asyncio loop. Some loop/selector combinations queue call_soon_threadsafe
-    callbacks without waking an otherwise idle selector. A short shielded wait
-    keeps the execution loop responsive without cancelling its decision future.
-    """
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout_seconds if timeout_seconds > 0 else None
-    while True:
-        if future.done():
-            return future.result()
-        wait_seconds = 0.25
-        if deadline is not None:
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                return {"action": "approve", "timed_out": True}
-            wait_seconds = min(wait_seconds, remaining)
-        try:
-            return await asyncio.wait_for(
-                asyncio.shield(future), timeout=wait_seconds)
-        except asyncio.TimeoutError:
-            if deadline is not None and loop.time() >= deadline:
-                return {"action": "approve", "timed_out": True}
-
-
-class MiniMaxH3ChainReview:
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "state": (STATE_TYPE, {
-                    "tooltip": "Current state from H3 Chain Current Shot. It "
-                               "identifies the scene whose saved segment is "
-                               "being reviewed."}),
-                "segment": (SEGMENT_TYPE, {
-                    "tooltip": "Persisted scene output from H3 Chain Segment "
-                               "Save. Saving before review makes every accepted "
-                               "scene recoverable."}),
-                "enabled": ("BOOLEAN", {
-                    "default": True,
-                    "tooltip": "Pause after every saved segment for approval."}),
-                "Continue": ("BOOLEAN", {
-                    "default": False,
-                    "tooltip": "Show every generated segment in the player but "
-                               "continue automatically without waiting for approval. "
-                               "The assembled final video replaces the last segment."}),
-                "play_notification_sound": ("BOOLEAN", {
-                    "default": False,
-                    "tooltip": "Play a browser chime when a segment becomes "
-                               "ready for review."}),
-                "auto_continue_timeout_minutes": ("FLOAT", {
-                    "default": 0.0,
-                    "min": 0.0,
-                    "max": 1440.0,
-                    "step": 0.5,
-                    "tooltip": "Automatically approve and continue after this "
-                               "many minutes. 0 waits indefinitely."}),
-                "unload_models_while_waiting": ("BOOLEAN", {
-                    "default": False,
-                    "tooltip": "Release model weights from VRAM after the review "
-                               "appears. Approval remains responsive; continuing "
-                               "must reload the model stack."}),
-                "assemble_partial_on_stop": ("BOOLEAN", {
-                    "default": True,
-                    "tooltip": "Approve & stop also joins every accepted segment "
-                               "through the current scene into a partial MP4."}),
-                "partial_audio_source": (["checkpointed", "source", "none"], {
-                    "default": "checkpointed",
-                    "tooltip": "Audio for the partial MP4. checkpointed uses each "
-                               "saved delivered-audio track; source requires the "
-                               "full source_audio input."}),
-            },
-            "optional": {
-                "audio": ("AUDIO", {
-                    "tooltip": "Wire frame-exact delivered audio from H3 "
-                               "MiniMax H3 Contex Loop Trim for synchronized "
-                               "review."}),
-                "source_audio": ("AUDIO", {
-                    "tooltip": "Optional full source track used only when partial "
-                               "audio source is source."}),
-            },
-            "hidden": {
-                "dynprompt": "DYNPROMPT",
-                "unique_id": "UNIQUE_ID",
-            },
-        }
-
-    RETURN_TYPES = (SEGMENT_TYPE, "STRING")
-    RETURN_NAMES = ("segment", "status")
-    OUTPUT_TOOLTIPS = (
-        "The approved segment, or the same segment after review is disabled. "
-        "Connect to Loop End.",
-        "Review decision, retry seed, timeout, stop, or partial-assembly status.",
-    )
-    FUNCTION = "review"
-    OUTPUT_NODE = True
-    CATEGORY = "conditioning/minimax/contex_loop"
-    DESCRIPTION = ("Pause after a checkpointed H3 segment for synchronized "
-                   "video/audio review. Approve, stop, retry an edited scene "
-                   "prompt, or reroll its seed from the node UI.")
-
-    @classmethod
-    def IS_CHANGED(cls, *args, **kwargs):
-        return float("NaN")
-
-    async def review(self, state, segment, enabled, Continue, play_notification_sound,
-                     auto_continue_timeout_minutes, unload_models_while_waiting,
-                     assemble_partial_on_stop, partial_audio_source, audio=None,
-                     source_audio=None,
-                     dynprompt=None, unique_id=None):
-        plan = state["plan"]
-        index = int(state["index"])
-        if int(segment.get("index", -1)) != index:
-            raise ValueError(
-                "H3 Chain Review received the wrong segment for clip %d." % index)
-        if not enabled:
-            status = "review bypassed for clip %d" % index
-            return {"ui": {"text": [status]}, "result": (segment, status)}
-        if PromptServer is None or web is None:
-            raise RuntimeError("H3 Chain Review requires ComfyUI's prompt server.")
-
-        # Publish the persisted video and pending token BEFORE preparing the
-        # optional audiovisual preview. Firefox/proxy websocket differences
-        # made this ordering bug look like a dead button: a slow or stuck audio
-        # mux meant the browser never received a token at all. Review audio is
-        # a convenience, not part of checkpoint validity, so it must never hold
-        # the gate controls hostage.
-        video, _has_audio, no_audio_warning = _review_video(
-            plan, segment, None)
-        shot = plan["shots"][index - 1]
-        timeout_seconds = _review_timeout_seconds(
-            auto_continue_timeout_minutes)
-        server_now = time.time()
-        deadline = server_now + timeout_seconds if timeout_seconds > 0 else None
-        token = uuid.uuid4().hex
-        payload = {
-            "token": token,
-            "node_id": _review_display_id(unique_id, dynprompt),
-            "execution_id": str(unique_id),
-            "clip_index": index,
-            "clip_count": len(plan["shots"]),
-            "shot_id": shot["id"],
-            "scene_prompt": shot.get("scene_prompt", shot["prompt"]),
-            "prompt_prefix": str(plan.get("prompt_prefix") or ""),
-            "seed": str(shot["seed"]),
-            "video": video,
-            "has_audio": False,
-            "warning": ("Preparing synchronized audio preview…"
-                        if audio is not None else no_audio_warning),
-            "preview_pending": audio is not None,
-            "preview_revision": 0,
-            "auto_continue": bool(Continue),
-            "play_notification_sound": bool(play_notification_sound),
-            "unload_models_while_waiting": bool(unload_models_while_waiting),
-            "assemble_partial_on_stop": bool(assemble_partial_on_stop),
-            "timeout_seconds": timeout_seconds,
-            "deadline": deadline,
-            "server_now": server_now,
-        }
-        PromptServer.instance.send_sync(
-            "simple_h3_chain_review", dict(payload),
-            PromptServer.instance.client_id)
-
-        if audio is not None:
-            # Keep tensor-to-WAV conversion on Comfy's execution thread. Some
-            # PyTorch builds can deadlock when their CPU tensor pools are first
-            # entered from asyncio.to_thread. The token is already public, and
-            # The external ffmpeg path is time-bounded, and either media backend
-            # can fail into a silent review instead of an unresolvable workflow
-            # hang.
-            try:
-                video, has_audio, warning = _review_video(plan, segment, audio)
-            except Exception as exc:
-                _LOG.exception("H3 Chain synchronized review preview failed")
-                has_audio = False
-                warning = (
-                    "Synchronized review audio is unavailable (%s). The saved "
-                    "segment/checkpoint is valid; this review is silent." % exc)
-            payload.update({
-                "video": video,
-                "has_audio": has_audio,
-                "warning": warning,
-                "preview_pending": False,
-                "preview_revision": 1,
-                "server_now": time.time(),
-            })
-            PromptServer.instance.send_sync(
-                "simple_h3_chain_review", dict(payload),
-                PromptServer.instance.client_id)
-
-        if Continue:
-            status = "Continue enabled; displayed clip %d/%d and continuing" % (
-                index, len(plan["shots"]))
-            if index == len(plan["shots"]):
-                _PENDING_FINAL_REVIEW_PREVIEWS[
-                    _final_review_preview_key(plan)
-                ] = {
-                    "token": token,
-                    "node_id": payload["node_id"],
-                    "client_id": PromptServer.instance.client_id,
-                }
-            PromptServer.instance.send_sync(
-                "simple_h3_chain_review_resolved",
-                {"token": token, "node_id": payload["node_id"],
-                 "action": "auto_continue", "status": status},
-                PromptServer.instance.client_id)
-            return {"ui": {"text": [status]}, "result": (segment, status)}
-
-        loop = asyncio.get_running_loop()
-        future = loop.create_future()
-        _PENDING_REVIEWS[token] = {
-            "future": future,
-            "loop": loop,
-            "public": payload,
-            "current_seed": int(shot["seed"]),
-        }
-
-        if unload_models_while_waiting:
-            try:
-                import comfy.model_management as model_management
-                model_management.unload_all_models()
-            except Exception as exc:
-                _LOG.warning("H3 Chain Review could not unload models: %s", exc)
-
-        try:
-            decision = await _await_review_decision(future, timeout_seconds)
-        finally:
-            _PENDING_REVIEWS.pop(token, None)
-            if not future.done():
-                future.cancel()
-
-        action = decision["action"]
-        if action == "approve":
-            timed_out = bool(decision.get("timed_out"))
-            status = (("review timed out; auto-approved clip %d/%d; continuing")
-                      if timed_out else ("approved clip %d/%d; continuing")) % (
-                          index, len(plan["shots"]))
-            if index == len(plan["shots"]):
-                _PENDING_FINAL_REVIEW_PREVIEWS[
-                    _final_review_preview_key(plan)
-                ] = {
-                    "token": token,
-                    "node_id": payload["node_id"],
-                    "client_id": PromptServer.instance.client_id,
-                }
-            if timed_out:
-                PromptServer.instance.send_sync(
-                    "simple_h3_chain_review_resolved",
-                    {"token": token, "node_id": payload["node_id"],
-                     "action": "timeout_approve", "status": status},
-                    PromptServer.instance.client_id)
-            return {"ui": {"text": [status]}, "result": (segment, status)}
-        if action == "stop":
-            if ExecutionBlocker is None:
-                raise RuntimeError("This ComfyUI build does not support review blocking.")
-            status = "approved clip %d and stopped at its checkpoint" % index
-            partial_item = None
-            if assemble_partial_on_stop:
+        def purge(path):
+            resolved = os.path.abspath(path)
+            if resolved in retained:
+                return
+            if os.path.isdir(resolved) and not os.path.islink(resolved):
+                for entry in os.listdir(resolved):
+                    purge(os.path.join(resolved, entry))
                 try:
-                    partial_path, partial_warning = _assemble_review_partial(
-                        state, segment, partial_audio_source, source_audio)
-                    partial_item = _video_output_item(partial_path)
-                    status += "; partial video: %s" % partial_path
-                    if partial_warning:
-                        status += "; %s" % partial_warning
-                except Exception as exc:
-                    _LOG.exception("H3 Chain partial stop assembly failed")
-                    status += "; partial assembly failed: %s" % exc
-            resolved = {
-                "token": token,
-                "node_id": payload["node_id"],
-                "action": "stop",
-                "status": status,
-            }
-            if partial_item is not None:
-                resolved["partial_video"] = partial_item
-            PromptServer.instance.send_sync(
-                "simple_h3_chain_review_resolved", resolved,
-                PromptServer.instance.client_id)
-            return {
-                "ui": {"text": [status]},
-                "result": (ExecutionBlocker(None), status),
-            }
-        if action != "retry":
-            raise RuntimeError("Unknown H3 review decision %r." % action)
-
-        revised_segment = dict(segment)
-        revised_segment["_h3_review_decision"] = {
-            "action": "retry",
-            "scene_prompt": decision["scene_prompt"],
-            "seed": int(decision["seed"]),
-        }
-        status = "retrying clip %d with seed %d" % (
-            index, int(decision["seed"]))
-        return {"ui": {"text": [status]},
-                "result": (revised_segment, status)}
-
-
-def _manifest_from_segments(plan: dict[str, Any], values: list[dict[str, Any]],
-                            complete: bool) -> dict[str, Any]:
-    segments = []
-    archives = _available_run_archives(plan)
-    for item in values:
-        segment = _public_segment(item)
-        index = int(segment.get("index", -1))
-        if 1 <= index <= len(plan["shots"]):
-            for key, value in _prompt_fields(plan, index).items():
-                segment.setdefault(key, value)
-        if archives:
-            segment.setdefault("archives", archives)
-        segments.append(segment)
-    expected_count = len(plan["shots"]) if complete else len(segments)
-    if expected_count < 1:
-        raise ValueError("H3 chain manifest requires at least one saved clip.")
-    if len(segments) != expected_count:
-        raise ValueError(
-            "H3 chain manifest is incomplete: found %d persisted clips, expected %d."
-            % (len(segments), expected_count))
-    indexes = [int(item.get("index", -1)) for item in segments]
-    if indexes != list(range(1, expected_count + 1)):
-        raise ValueError("H3 chain manifest segment indexes are not contiguous.")
-    total_frames = int(plan["total_delivered_frames"]) if complete else sum(
-        int(item.get(
-            "delivered_frames",
-            plan["shots"][int(item["index"]) - 1]["delivered_frames"]))
-        for item in segments)
-    manifest = {
-        "format": ("h3_chain_manifest_v3" if complete
-                   else "h3_chain_partial_manifest_v3"),
-        "run_name": plan["run_name"],
-        "plan_hash": plan["plan_hash"],
-        "prompt_prefix": str(plan.get("prompt_prefix") or ""),
-        "compatibility": plan["compatibility"],
-        "clip_count": expected_count,
-        "total_delivered_frames": total_frames,
-        "duration_seconds": total_frames / float(FPS),
-        "segments": segments,
-    }
-    if archives:
-        manifest["archives"] = archives
-    if isinstance(plan.get("prelude"), dict):
-        manifest["prelude"] = _json_document(plan["prelude"])
-    if not complete:
-        manifest["planned_clip_count"] = len(plan["shots"])
-        manifest["last_completed_clip"] = len(segments)
-    return manifest
-
-
-def _manifest_from_state(state: dict[str, Any]) -> dict[str, Any]:
-    return _manifest_from_segments(state["plan"], state["segments"], True)
-
-
-def _partial_manifest(state: dict[str, Any],
-                      segment: dict[str, Any]) -> dict[str, Any]:
-    plan = state["plan"]
-    index = int(state["index"])
-    values = list(state.get("segments", [])) + [_public_segment(segment)]
-    if index != len(values):
-        raise ValueError(
-            "H3 partial manifest expected clip %d after %d predecessors." %
-            (index, len(values) - 1))
-    return _manifest_from_segments(plan, values, False)
-
-
-def _manifest_path(plan: dict[str, Any]) -> str:
-    return os.path.join(_run_dir(plan), "manifest.json")
-
-
-class MiniMaxH3ChainLoopEnd:
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "flow": (FLOW_TYPE, {
-                    "rawLink": True,
-                    "tooltip": "Connect DIRECTLY from Loop Start's flow "
-                               "output. This raw link defines the recursive body "
-                               "that Loop End clones for later scenes."}),
-                "state": (STATE_TYPE, {
-                    "tooltip": "Current state from Current Shot. Loop End adds "
-                               "the accepted segment and advances its scene "
-                               "index."}),
-                "images": ("IMAGE", {
-                    "tooltip": "Delivered current-scene images after Motion "
-                               "Context Trim. Their tail becomes the next "
-                               "scene's visual context."}),
-                "sampled_latent": ("LATENT", {
-                    "tooltip": "Current sampler output. Its AV streams become "
-                               "the next scene's generated-audio context when "
-                               "the selected audio mode requires it."}),
-                "segment": (SEGMENT_TYPE, {
-                    "tooltip": "Approved persisted segment from Review Gate, "
-                               "or directly from Segment Save when no review is "
-                               "wanted."}),
-            },
-            "hidden": {
-                "dynprompt": "DYNPROMPT",
-                "unique_id": "UNIQUE_ID",
-            },
-        }
-
-    RETURN_TYPES = (MANIFEST_TYPE, "STRING", "IMAGE", "LATENT")
-    RETURN_NAMES = ("manifest", "manifest_json", "last_context_frames",
-                    "last_context_latent")
-    OUTPUT_TOOLTIPS = (
-        "Completed chain manifest for H3 Chain Assemble. Produced only when "
-        "the final scene is accepted.",
-        "Human-readable JSON form of the completed manifest.",
-        "Delivered tail frames from the final scene for optional chaining into "
-        "another workflow.",
-        "Final sampled H3 AV latent for optional continuation outside this loop.",
-    )
-    FUNCTION = "end"
-    CATEGORY = "conditioning/minimax/contex_loop"
-    DESCRIPTION = ("Finish one persisted clip, carry only its context tail and "
-                   "AV latent, then recursively execute the next shot.")
-
-    def _explore_dependencies(self, node_id: str, dynprompt: Any,
-                              upstream: dict[str, list[str]],
-                              parent_ids: list[str]) -> None:
-        node_info = dynprompt.get_node(node_id)
-        for value in node_info.get("inputs", {}).values():
-            if not is_link(value):
-                continue
-            parent_id = value[0]
-            display_id = dynprompt.get_display_node_id(parent_id)
-            display_node = dynprompt.get_node(display_id)
-            if display_node["class_type"] != "MiniMaxH3ChainLoopEnd":
-                parent_ids.append(display_id)
-            if parent_id not in upstream:
-                upstream[parent_id] = []
-                self._explore_dependencies(parent_id, dynprompt, upstream,
-                                           parent_ids)
-            upstream[parent_id].append(node_id)
-
-    def _explore_output_nodes(self, dynprompt: Any,
-                              upstream: dict[str, list[str]],
-                              parent_ids: list[str]) -> None:
-        try:
-            import nodes as comfy_nodes
-            mappings = comfy_nodes.NODE_CLASS_MAPPINGS
-        except Exception:
-            return
-        output_nodes: dict[str, Any] = {}
-        for node_id, node in dynprompt.get_original_prompt().items():
-            class_def = mappings.get(node.get("class_type"))
-            if not class_def or not getattr(class_def, "OUTPUT_NODE", False):
-                continue
-            for value in node.get("inputs", {}).values():
-                if is_link(value):
-                    output_nodes[node_id] = value
-        for parent_id in list(upstream):
-            display_id = dynprompt.get_display_node_id(parent_id)
-            for output_id, link in output_nodes.items():
-                linked_id = link[0]
-                if (linked_id in parent_ids and display_id == linked_id and
-                        output_id not in upstream[parent_id]):
-                    if "." in parent_id:
-                        parts = parent_id.split(".")
-                        parts[-1] = output_id
-                        upstream[parent_id].append(".".join(parts))
-                    else:
-                        upstream[parent_id].append(output_id)
-
-    def _collect_contained(self, node_id: str,
-                           upstream: dict[str, list[str]],
-                           contained: dict[str, bool]) -> None:
-        for child_id in upstream.get(node_id, []):
-            if child_id in contained:
-                continue
-            contained[child_id] = True
-            self._collect_contained(child_id, upstream, contained)
-
-    def _recurse(self, flow, next_state, dynprompt, unique_id):
-        if GraphBuilder is None:
-            raise RuntimeError("H3 Chain Loop requires ComfyUI GraphBuilder.")
-        unique_id = str(unique_id)
-        upstream: dict[str, list[str]] = {}
-        parent_ids: list[str] = []
-        self._explore_dependencies(unique_id, dynprompt, upstream, parent_ids)
-        parent_ids = list(set(parent_ids))
-        self._explore_output_nodes(dynprompt, upstream, parent_ids)
-
-        open_node = str(flow[0])
-        start_info = dynprompt.get_node(open_node)
-        compatible_start_types = {
-            "MiniMaxH3ChainLoopStart",
-            "SimpleH3ChainLoopStart",
-        }
-        if start_info["class_type"] not in compatible_start_types:
-            raise ValueError("H3 Chain Loop End must receive flow from H3 Chain Loop Start.")
-        contained: dict[str, bool] = {unique_id: True, open_node: True}
-        self._collect_contained(open_node, upstream, contained)
-
-        graph = GraphBuilder()
-        for node_id in contained:
-            original = dynprompt.get_node(node_id)
-            clone_id = "Recurse" if node_id == unique_id else node_id
-            node = graph.node(original["class_type"], clone_id)
-            node.set_override_display_id(node_id)
-        for node_id in contained:
-            original = dynprompt.get_node(node_id)
-            clone_id = "Recurse" if node_id == unique_id else node_id
-            node = graph.lookup_node(clone_id)
-            for key, value in original.get("inputs", {}).items():
-                if is_link(value) and value[0] in contained:
-                    # Loop End is deliberately cloned under the reserved
-                    # ``Recurse`` id. Final output nodes (assemblers/previews)
-                    # can legitimately consume its manifest, so their parent
-                    # link must follow that renamed clone instead of looking
-                    # up the original display id and receiving None.
-                    parent_id = (
-                        "Recurse" if str(value[0]) == unique_id else value[0]
-                    )
-                    parent = graph.lookup_node(parent_id)
-                    if parent is None:
-                        raise RuntimeError(
-                            "H3 Chain recursive graph could not resolve parent "
-                            "%s (cloned as %s) for node %s input %s."
-                            % (value[0], parent_id, node_id, key)
-                        )
-                    node.set_input(key, parent.out(value[1]))
-                else:
-                    node.set_input(key, value)
-        graph.lookup_node(open_node).set_input("initial_state", next_state)
-        # The imported source may contain thousands of decoded frames. Once
-        # Loop Start has reduced it to typed state, recursive iterations must
-        # not keep the adapter dependency alive or prepare the prelude again.
-        if "external_context" in start_info.get("inputs", {}):
-            graph.lookup_node(open_node).set_input("external_context", None)
-        recurse = graph.lookup_node("Recurse")
-        return {
-            "result": tuple(recurse.out(index)
-                            for index in range(len(self.RETURN_TYPES))),
-            "expand": graph.finalize(),
-        }
-
-    def end(self, flow, state, images, sampled_latent, segment,
-            dynprompt=None, unique_id=None):
-        plan = state["plan"]
-        index = int(state["index"])
-        if int(segment.get("index", -1)) != index:
-            raise ValueError("H3 Chain End received the wrong segment for clip %d."
-                             % index)
-        review = segment.get("_h3_review_decision")
-        if isinstance(review, dict) and review.get("action") == "retry":
-            revised_plan = _plan_with_review_revision(
-                plan, index, review.get("scene_prompt", ""),
-                int(review.get("seed", plan["shots"][index - 1]["seed"])))
-            retry_state = dict(state)
-            retry_state["plan"] = revised_plan
-            # Keep the predecessor context and accepted segment list unchanged;
-            # the just-saved rejected artifact is transactionally replaced by
-            # Segment Save when this same index completes again.
-            return self._recurse(flow, retry_state, dynprompt, unique_id)
-        context_length = int(plan["compatibility"]["context_length"])
-        next_state = {
-            "plan": plan,
-            "index": index + 1,
-            "range_start": int(state.get("range_start", 1)),
-            "end_clip": int(state.get("end_clip", len(plan["shots"]))),
-            # clone: a tensor view would retain the entire decoded clip
-            "previous_frames": _tensor_cpu_clone(images[-context_length:]),
-            "previous_latent": _compact_latent(sampled_latent),
-            "previous_refined_latent": (
-                _compact_latent(sampled_latent["_simple_h3_refined_latent"])
-                if isinstance(sampled_latent.get("_simple_h3_refined_latent"), dict)
-                else None
-            ),
-            "segments": list(state.get("segments", [])) +
-                        [_public_segment(segment)],
-            "resumed_from": state.get("resumed_from", 0),
-        }
-        end_clip = int(next_state["end_clip"])
-        if index < end_clip:
-            return self._recurse(flow, next_state, dynprompt, unique_id)
-
-        complete = end_clip == len(plan["shots"])
-        manifest = _manifest_from_segments(
-            plan, next_state["segments"], complete=complete)
-        # A normal chain has already created its run directory in Segment Save.
-        # Keeping this conditional also permits lightweight/custom segment sinks
-        # that deliberately do not use the disk-backed saver.
-        if os.path.isdir(_run_dir(plan)):
-            if complete:
-                manifest_path = _manifest_path(plan)
+                    os.rmdir(resolved)
+                except OSError:
+                    pass
             else:
-                manifest_path = os.path.join(
-                    _run_dir(plan), "partial",
-                    "through_clip_%04d.manifest.json" % end_clip)
-            _atomic_json(manifest_path, manifest)
-        manifest_json = json.dumps(manifest, ensure_ascii=False, indent=2,
-                                   sort_keys=True)
-        return (manifest, manifest_json, next_state["previous_frames"],
-                next_state["previous_latent"])
+                _chain._safe_unlink(resolved)
 
+        artifacts = {"previews", "checkpoints", "reviews", "source", "manifest.json", "plan.json", "workflow.json", "api_prompt.json"}
+        if os.path.isdir(run_dir):
+            for name in os.listdir(run_dir):
+                if name in artifacts:
+                    purge(os.path.join(run_dir, name))
 
-class MiniMaxH3ChainManifestLoad:
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "plan": (PLAN_TYPE, {
-                    "tooltip": "The same validated H3 Chain Plan used for the "
-                               "original render. Plan and generation "
-                               "fingerprints are checked against every saved "
-                               "scene."}),
-            },
-            "optional": {
-                "source_audio": ("AUDIO", {
-                    "tooltip": "The original full source track when the plan "
-                               "uses source_track or source_plus_timeline. Its "
-                               "fingerprint must match the saved checkpoints."}),
-                "external_context": (EXTERNAL_CONTEXT_TYPE, {
-                    "tooltip": "Reconnect the same Existing Video Context used "
-                               "for scene 1. Its tail fingerprint restores the "
-                               "correct resume contract and its persisted "
-                               "prelude remains available to Assemble."}),
-            },
-        }
-
-    RETURN_TYPES = (MANIFEST_TYPE, "STRING", "STRING")
-    RETURN_NAMES = ("manifest", "manifest_json", "status")
-    OUTPUT_TOOLTIPS = (
-        "Verified completed manifest reconstructed from saved scene "
-        "checkpoints; connect to H3 Chain Assemble.",
-        "Human-readable JSON form of the reconstructed manifest.",
-        "Number of verified scenes and checkpoint directory used.",
-    )
-    FUNCTION = "load"
-    CATEGORY = "conditioning/minimax/contex_loop"
-    DESCRIPTION = ("Validate every saved clip and rebuild a completed chain "
-                   "manifest without rerendering the final clip.")
-
-    @classmethod
-    def IS_CHANGED(cls, *args, **kwargs):
-        return float("NaN")
-
-    def load(self, plan, source_audio=None, external_context=None):
-        prepared_plan = _plan_with_external_context(plan, external_context)
-        prepared_plan = _plan_with_source_audio(prepared_plan, source_audio)
-        completed = _load_resume_state(
-            prepared_plan, len(prepared_plan["shots"]) + 1)
-        manifest = _manifest_from_state(completed)
-        _atomic_json(_manifest_path(prepared_plan), manifest)
-        manifest_json = json.dumps(
-            manifest, ensure_ascii=False, indent=2, sort_keys=True)
-        status = "loaded and verified %d saved clips from %s" % (
-            len(manifest["segments"]), _run_dir(prepared_plan))
-        return (manifest, manifest_json, status)
-
-
-def _generated_audio(manifest: dict[str, Any]) -> dict[str, Any]:
-    if _st_load is None or torch is None:
-        raise RuntimeError("Generated-audio assembly requires safetensors and torch.")
-    waveforms = []
-    sample_rate = None
-    for segment in manifest["segments"]:
-        checkpoint = _absolute_output_path(segment["checkpoint"])
-        tensors = _st_load(checkpoint)
-        if "delivered_audio" not in tensors:
-            raise ValueError(
-                "Checkpoint for clip %d has no delivered audio. Wire decoded "
-                "audio through Trim and Segment Save." % segment["index"])
-        current_rate = int(segment.get("sample_rate", 0))
-        if current_rate <= 0:
-            raise ValueError("Checkpoint for clip %d has no audio sample rate."
-                             % segment["index"])
-        if sample_rate is None:
-            sample_rate = current_rate
-        elif current_rate != sample_rate:
-            raise ValueError("Generated segment audio sample rates do not match.")
-        waveform = tensors["delivered_audio"]
-        expected = int(round(
-            int(segment["delivered_frames"]) / float(FPS) * current_rate))
-        if int(waveform.shape[-1]) != expected:
-            raise ValueError(
-                "Checkpoint for clip %d has %d delivered audio samples; expected "
-                "%d for %d frames." %
-                (segment["index"], int(waveform.shape[-1]), expected,
-                 int(segment["delivered_frames"])))
-        waveforms.append(waveform)
-    fingerprint = str(
-        manifest.get("compatibility", {}).get("generation_fingerprint") or ""
-    )
-    if not any(f"type={mode}" in fingerprint for mode in ("masked_av", "transfer_av", "composed_av")):
-        return {"waveform": torch.cat(waveforms, dim=-1),
-                "sample_rate": int(sample_rate)}
-
-    def conform_masked_span(waveform, samples, label):
-        """Time-conform tiny H3 grid differences without adding silence."""
-        samples = int(samples)
-        current = int(waveform.shape[-1])
-        if current == samples:
-            return waveform.detach().cpu().contiguous()
-        fractional = abs(samples - current) / float(max(1, current))
-        if fractional > 0.005:
-            raise ValueError(
-                "%s differs from its frame-derived timeline by %.3f%%."
-                % (label, fractional * 100.0)
+    def assemble(
+        self, manifest, filename, save_output, source_audio=None,
+        preserve_recovery=False, use_video_audio=False, prompt=None, unique_id=None
+    ):
+        final_name = _versioned_final_name(manifest, filename)
+        audio_source = "plan"
+        assembly_manifest = manifest
+        fps = _chain._fps_of(manifest)
+        if use_video_audio:
+            source_audio = _chain._source_audio_from_vhs(
+                prompt, unique_id, int(manifest["total_delivered_frames"]) / fps
             )
-        channels = int(waveform.shape[1])
-        fitted = torch.nn.functional.interpolate(
-            waveform.to(dtype=torch.float32).reshape(-1, 1, current),
-            size=samples, mode="linear", align_corners=False,
-        ).reshape(1, channels, samples)
-        _LOG.info(
-            "%s time-conformed %d -> %d samples for an exact frame boundary",
-            label, current, samples,
-        )
-        return fitted.detach().cpu().contiguous()
-
-    # Current upstream masked-AV ownership rule: each new extension contains
-    # the protected audio prefix generated with the half-cosine release. Keep
-    # that complete decoded audio and overwrite the matching tail of the
-    # preceding timeline instead of discarding the prefix at Trim.
-    total_frames = int(manifest["total_delivered_frames"])
-    total_samples = int(round(total_frames / float(FPS) * sample_rate))
-    first = manifest["segments"][0]
-    first_checkpoint = _absolute_output_path(first["checkpoint"])
-    first_tensors = _st_load(first_checkpoint)
-    first_wave = first_tensors.get("masked_raw_audio")
-    first_head_samples = 0
-    if first_wave is None:
-        first_wave = first_tensors["delivered_audio"]
-    else:
-        # Scene 1 continuing an imported video starts its raw audio with the
-        # repeated imported-context head; the picture delivers only after it.
-        first_head_frames = max(0, min(
-            int(manifest.get("compatibility", {}).get("context_length", 39)),
-            int(first.get("raw_frames", first["delivered_frames"]))
-            - int(first["delivered_frames"])))
-        first_head_samples = int(round(first_head_frames / float(FPS) * sample_rate))
-    channels = int(first_wave.shape[1])
-    audio_out = torch.empty(
-        (1, channels, total_samples), dtype=first_wave.dtype, device="cpu"
-    )
-    first_active_frames = int(first["delivered_frames"])
-    first_end = int(round(
-        first_active_frames / float(FPS) * sample_rate
-    ))
-    first_relative_samples = int(round(
-        first_active_frames / float(FPS) * sample_rate
-    ))
-    first_wave = first_wave[..., first_head_samples:first_head_samples + first_relative_samples]
-    first_wave = conform_masked_span(
-        first_wave, first_end, "Simple H3 masked_av clip 1 audio"
-    )
-    audio_out[..., :first_end].copy_(first_wave)
-    cumulative_frames = int(first["delivered_frames"])
-
-    for segment in manifest["segments"][1:]:
-        checkpoint = _absolute_output_path(segment["checkpoint"])
-        tensors = _st_load(checkpoint)
-        raw_wave = tensors.get("masked_raw_audio")
-        if raw_wave is None:
-            raise ValueError(
-                "Checkpoint for masked_av clip %d predates overlap-owned audio. "
-                "Regenerate this clip with the current Simple H3 nodes."
-                % int(segment["index"])
-            )
-        overlap_frames = int(
-            manifest.get("compatibility", {}).get("context_length", 39)
-        )
-        tail_padding = max(
-            0,
-            int(segment["raw_frames"])
-            - int(segment["delivered_frames"])
-            - overlap_frames,
-        )
-        active_raw_frames = int(segment["raw_frames"]) - tail_padding
-        start_frame = cumulative_frames - overlap_frames
-        end_frame = start_frame + active_raw_frames
-        start_sample = int(round(start_frame / float(FPS) * sample_rate))
-        end_sample = int(round(end_frame / float(FPS) * sample_rate))
-        expected = end_sample - start_sample
-        relative_active_samples = int(round(
-            active_raw_frames / float(FPS) * sample_rate
-        ))
-        raw_wave = raw_wave[..., :relative_active_samples]
-        raw_wave = conform_masked_span(
-            raw_wave, expected,
-            "Simple H3 masked_av clip %d audio" % int(segment["index"]),
-        )
-        audio_out[..., start_sample:end_sample].copy_(raw_wave)
-        _LOG.info(
-            "Simple H3 masked_av audio: clip %d owns %d-frame protected overlap "
-            "from absolute frame %d; removed %d final H3-grid padding frames",
-            int(segment["index"]), overlap_frames, start_frame, tail_padding,
-        )
-        cumulative_frames = end_frame
-
-    if cumulative_frames != total_frames:
-        raise RuntimeError(
-            "Simple H3 masked_av audio timeline ended at frame %d; expected %d."
-            % (cumulative_frames, total_frames)
-        )
-    return {"waveform": audio_out, "sample_rate": int(sample_rate)}
-
-
-def _validate_prelude(manifest: dict[str, Any]) -> dict[str, Any] | None:
-    value = manifest.get("prelude")
-    if value is None:
-        return None
-    if not isinstance(value, dict) or not bool(value.get("prepend")):
-        raise ValueError("H3 chain manifest has an invalid prelude record.")
-    frames = int(value.get("frame_count", 0))
-    if frames < 1 or int(value.get("fps", 0)) != FPS:
-        raise ValueError(
-            "H3 chain prelude must contain at least one frame at %d fps." % FPS)
-    compatibility = manifest.get("compatibility") or {}
-    if (int(value.get("width", 0)) != int(compatibility.get("delivery_width", compatibility.get("width", 0))) or
-            int(value.get("height", 0)) !=
-            int(compatibility.get("delivery_height", compatibility.get("height", 0)))):
-        raise ValueError(
-            "H3 chain prelude dimensions do not match generated segments.")
-    video_value = value.get("video")
-    expected_video_hash = str(value.get("video_sha256") or "")
-    if not isinstance(video_value, str) or not expected_video_hash:
-        raise ValueError("H3 chain prelude has no verified video artifact.")
-    video_path = _absolute_output_path(video_value)
-    if not os.path.isfile(video_path):
-        raise FileNotFoundError("H3 chain prelude video is missing: %s" % video_path)
-    if _file_sha256(video_path) != expected_video_hash:
-        raise ValueError("H3 chain prelude video failed its SHA-256 integrity check.")
-    audio_value = value.get("audio")
-    if audio_value is not None:
-        expected_audio_hash = str(value.get("audio_sha256") or "")
-        if not isinstance(audio_value, str) or not expected_audio_hash:
-            raise ValueError("H3 chain prelude has an unverified audio artifact.")
-        audio_path = _absolute_output_path(audio_value)
-        if not os.path.isfile(audio_path):
-            raise FileNotFoundError(
-                "H3 chain prelude audio is missing: %s" % audio_path)
-        if _file_sha256(audio_path) != expected_audio_hash:
-            raise ValueError(
-                "H3 chain prelude audio failed its SHA-256 integrity check.")
-    return value
-
-
-def _prelude_audio(record: dict[str, Any]) -> dict[str, Any] | None:
-    value = record.get("audio")
-    if value is None:
-        return None
-    if _st_load is None:
-        raise RuntimeError("safetensors is required to load H3 prelude audio.")
-    tensors = _st_load(_absolute_output_path(value))
-    waveform = tensors.get("waveform")
-    if waveform is None:
-        raise ValueError("H3 chain prelude audio contains no waveform tensor.")
-    sample_rate = int(record.get("audio_sample_rate", 0))
-    audio = {"waveform": waveform, "sample_rate": sample_rate}
-    _validate_audio(audio, "H3 chain prelude audio",
-                    expected_frames=int(record["frame_count"]))
-    return audio
-
-
-def _audio_with_prelude(
-    audio: dict[str, Any],
-    extension_frames: int,
-    prelude: dict[str, Any],
-) -> dict[str, Any]:
-    waveform, sample_rate = _audio_waveform_3d(
-        audio, "H3 extension assembly audio")
-    channels = int(waveform.shape[1])
-    extension_samples = int(round(
-        int(extension_frames) / float(FPS) * sample_rate))
-    normalized_extension = _resample_audio_exact(
-        {"waveform": waveform, "sample_rate": sample_rate},
-        sample_rate, extension_samples, channels,
-        "H3 extension assembly audio")
-    prelude_samples = int(round(
-        int(prelude["frame_count"]) / float(FPS) * sample_rate))
-    saved = _prelude_audio(prelude)
-    if saved is None:
-        prefix = torch.zeros(
-            (1, channels, prelude_samples), dtype=torch.float32)
-    else:
-        prefix = _resample_audio_exact(
-            saved, sample_rate, prelude_samples, channels,
-            "H3 chain prelude audio")["waveform"]
-    return {
-        "waveform": torch.cat(
-            (prefix, normalized_extension["waveform"]), dim=-1),
-        "sample_rate": sample_rate,
-    }
-
-
-def _validate_manifest(manifest: dict[str, Any]) -> list[dict[str, Any]]:
-    segments = manifest.get("segments") or []
-    clip_count = int(manifest.get("clip_count", 0))
-    if clip_count < 1 or len(segments) != clip_count:
-        raise ValueError(
-            "H3 chain manifest contains %d segments; expected %d." %
-            (len(segments), clip_count))
-    total_frames = 0
-    for index, segment in enumerate(segments, start=1):
-        _verify_segment_artifacts(segment, index)
-        total_frames += int(segment.get("delivered_frames", 0))
-    expected_frames = int(manifest.get("total_delivered_frames", -1))
-    if total_frames != expected_frames:
-        raise ValueError(
-            "H3 chain manifest segment durations total %d frames; expected %d."
-            % (total_frames, expected_frames))
-    return segments
-
-
-def _run_ffmpeg(command: list[str], timeout_seconds: float | None = None) -> None:
-    try:
-        result = subprocess.run(
-            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            encoding="utf-8", errors="replace",
-            timeout=timeout_seconds)
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(
-            "ffmpeg timed out after %.1f seconds" % float(timeout_seconds)) from exc
-    if result.returncode:
-        tail = "\n".join(result.stderr.splitlines()[-20:])
-        raise RuntimeError("ffmpeg failed (%d):\n%s" % (result.returncode, tail))
-
-
-def _pyav_video_signature(stream: Any) -> tuple[Any, ...]:
-    codec = stream.codec_context
-    return (
-        str(codec.name or ""),
-        int(codec.width),
-        int(codec.height),
-        str(codec.format.name if codec.format is not None else ""),
-    )
-
-
-def _pyav_shift_packet(packet: Any, stream: Any,
-                        offset_seconds: Fraction) -> None:
-    """Move one remuxed segment packet onto the joined video timeline."""
-    time_base = packet.time_base or stream.time_base
-    if time_base is None:
-        raise RuntimeError(
-            "PyAV could not determine an H3 segment video time base.")
-    time_base = Fraction(time_base)
-    start_time = int(stream.start_time or 0)
-    start_seconds = Fraction(start_time) * Fraction(stream.time_base)
-    shift = round((offset_seconds - start_seconds) / time_base)
-    if packet.pts is not None:
-        packet.pts = int(packet.pts) + shift
-    if packet.dts is not None:
-        packet.dts = int(packet.dts) + shift
-
-
-def _pyav_concat_video(segment_paths: list[str], delivered_frames: list[int],
-                        path: str, metadata: dict[str, Any]) -> None:
-    """Stream-copy compatible H.264 segments without an ffmpeg executable."""
-    if av is None:
-        raise RuntimeError(
-            "H3 Chain Assemble found neither an ffmpeg executable nor PyAV.")
-    if len(segment_paths) != len(delivered_frames) or not segment_paths:
-        raise ValueError("PyAV H3 assembly requires one duration per segment.")
-
-    output = None
-    try:
-        output = av.open(
-            path, mode="w",
-            options={"movflags": "use_metadata_tags+faststart"})
-        for key, value in metadata.items():
-            if value is not None:
-                output.metadata[str(key)] = str(value)
-
-        output_stream = None
-        expected_signature = None
-        frame_offset = 0
-        for index, (source, frames) in enumerate(
-                zip(segment_paths, delivered_frames), start=1):
-            with av.open(source, mode="r") as current:
-                streams = list(current.streams.video)
-                if len(streams) != 1:
-                    raise ValueError(
-                        "H3 chain clip %d contains %d video streams; expected 1."
-                        % (index, len(streams)))
-                input_stream = streams[0]
-                signature = _pyav_video_signature(input_stream)
-                if output_stream is None:
-                    output_stream = output.add_stream_from_template(input_stream)
-                    expected_signature = signature
-                elif signature != expected_signature:
-                    raise ValueError(
-                        "H3 chain clip %d has incompatible video parameters %r; "
-                        "the first clip uses %r." %
-                        (index, signature, expected_signature))
-
-                offset = Fraction(frame_offset, FPS)
-                for packet in current.demux(input_stream):
-                    if packet.dts is None:
-                        continue
-                    _pyav_shift_packet(packet, input_stream, offset)
-                    packet.stream = output_stream
-                    output.mux(packet)
-            frame_offset += int(frames)
-        output.close()
-        output = None
-    except Exception:
-        if output is not None:
-            output.close()
-        _safe_unlink(path)
-        raise
-
-
-def _pyav_mux_audio(video_path: str, audio: dict[str, Any], path: str,
-                     bitrate_kbps: int, total_frames: int) -> None:
-    """Stream-copy joined video and encode frame-locked AAC through PyAV."""
-    if av is None or torch is None:
-        raise RuntimeError("PyAV H3 audio muxing requires PyAV and torch.")
-    waveform, sample_rate = _validate_audio(
-        audio, "PyAV H3 Chain Assemble audio")
-    if waveform.ndim == 3:
-        waveform = waveform[0]
-    elif waveform.ndim == 1:
-        waveform = waveform.unsqueeze(0)
-    if waveform.ndim != 2:
-        raise ValueError("H3 chain audio must be [batch,channels,samples].")
-    channels = int(waveform.shape[0])
-    if channels not in (1, 2):
-        raise ValueError(
-            "PyAV H3 assembly supports mono or stereo audio; got %d channels."
-            % channels)
-    required_samples = int(round(
-        int(total_frames) / float(FPS) * sample_rate))
-    if int(waveform.shape[-1]) < required_samples:
-        raise ValueError(
-            "PyAV H3 assembly audio contains %d samples; %d are required."
-            % (int(waveform.shape[-1]), required_samples))
-    waveform = (torch.clamp(waveform[..., :required_samples], -1.0, 1.0)
-                .to(device="cpu", dtype=torch.float32).contiguous().numpy())
-    layout = "mono" if channels == 1 else "stereo"
-
-    source = output = None
-    try:
-        source = av.open(video_path, mode="r")
-        streams = list(source.streams.video)
-        if len(streams) != 1:
-            raise ValueError(
-                "Joined H3 video contains %d video streams; expected 1."
-                % len(streams))
-        input_video = streams[0]
-        output = av.open(
-            path, mode="w",
-            options={"movflags": "use_metadata_tags+faststart"})
-        for key, value in source.metadata.items():
-            output.metadata[str(key)] = str(value)
-        output_video = output.add_stream_from_template(input_video)
-        output_audio = output.add_stream("aac", rate=sample_rate)
-        output_audio.bit_rate = int(bitrate_kbps) * 1000
-        output_audio.layout = layout
-
-        for packet in source.demux(input_video):
-            if packet.dts is None:
-                continue
-            packet.stream = output_video
-            output.mux(packet)
-
-        chunk_size = 1024
-        for start in range(0, required_samples, chunk_size):
-            stop = min(required_samples, start + chunk_size)
-            frame = av.AudioFrame.from_ndarray(
-                waveform[:, start:stop], format="fltp", layout=layout)
-            frame.sample_rate = sample_rate
-            frame.pts = start
-            frame.time_base = Fraction(1, sample_rate)
-            for packet in output_audio.encode(frame):
-                output.mux(packet)
-        for packet in output_audio.encode():
-            output.mux(packet)
-
-        output.close()
-        output = None
-        source.close()
-        source = None
-    except Exception:
-        if output is not None:
-            output.close()
-        if source is not None:
-            source.close()
-        _safe_unlink(path)
-        raise
-
-
-def _write_ffmetadata(path: str, metadata: dict[str, Any]) -> None:
-    def escape(value: Any) -> str:
-        text = str(value).replace("\\", "\\\\")
-        for character in ("=", ";", "#"):
-            text = text.replace(character, "\\" + character)
-        return text.replace("\n", "\\\n")
-
-    lines = [";FFMETADATA1"]
-    lines.extend("%s=%s" % (escape(key), escape(value))
-                 for key, value in metadata.items() if value is not None)
-    _atomic_text(path, "\n".join(lines) + "\n")
-
-
-def _manifest_media_metadata(manifest: dict[str, Any]) -> dict[str, str]:
-    metadata = _archive_media_metadata(manifest.get("archives"))
-    metadata.update({
-        "title": "MiniMax H3 chain - %s" % manifest.get("run_name", "h3_chain"),
-        "comment": "%d H3 scenes; prompts and recovery workflow embedded" %
-                   int(manifest.get("clip_count", 0)),
-        "h3_manifest": json.dumps(
-            manifest, ensure_ascii=False, separators=(",", ":")),
-    })
-    return metadata
-
-
-def _checkpoint_export_segments(manifest: dict[str, Any]) -> list[dict[str, Any]]:
-    segments = manifest.get("segments") or []
-    clip_count = int(manifest.get("clip_count", 0))
-    if clip_count < 1 or len(segments) != clip_count:
-        raise ValueError(
-            "H3 PNG export manifest contains %d segments; expected %d." %
-            (len(segments), clip_count))
-    delivered_total = 0
-    for expected_index, segment in enumerate(segments, start=1):
-        if int(segment.get("index", -1)) != expected_index:
-            raise ValueError(
-                "H3 PNG export requires contiguous segment indexes starting "
-                "at 1; expected clip %d." % expected_index)
-        checkpoint_value = segment.get("checkpoint")
-        if not isinstance(checkpoint_value, str):
-            raise ValueError(
-                "H3 PNG export clip %d has no checkpoint path." % expected_index)
-        checkpoint = _absolute_output_path(checkpoint_value)
-        if not os.path.isfile(checkpoint):
-            raise FileNotFoundError(
-                "H3 PNG export checkpoint is missing: %s" % checkpoint)
-        expected_hash = str(segment.get("checkpoint_sha256") or "")
-        if expected_hash and _file_sha256(checkpoint) != expected_hash:
-            raise ValueError(
-                "H3 PNG export clip %d checkpoint failed its SHA-256 integrity "
-                "check." % expected_index)
-        raw_frames = int(segment.get("raw_frames", 0))
-        delivered_frames = int(segment.get("delivered_frames", 0))
-        if raw_frames < 1 or delivered_frames < 1 or delivered_frames > raw_frames:
-            raise ValueError(
-                "H3 PNG export clip %d has invalid raw/delivered frame counts "
-                "%d/%d." % (expected_index, raw_frames, delivered_frames))
-        delivered_total += delivered_frames
-    expected_total = int(manifest.get("total_delivered_frames", -1))
-    if delivered_total != expected_total:
-        raise ValueError(
-            "H3 PNG export segment durations total %d frames; expected %d." %
-            (delivered_total, expected_total))
-    return segments
-
-
-def _new_export_directory(manifest: dict[str, Any], export_name: str) -> str:
-    run_name = _safe_name(manifest.get("run_name"), "h3_chain")
-    name = _safe_name(export_name, "png_sequence")
-    base = os.path.abspath(os.path.join(
-        _output_root(), run_name, "frames", name))
-    root = _output_root()
-    if os.path.commonpath([root, base]) != root:
-        raise ValueError("H3 PNG export path escapes the ComfyUI output directory.")
-    for suffix in range(0, 10000):
-        candidate = base if suffix == 0 else "%s_%04d" % (base, suffix + 1)
-        try:
-            os.makedirs(candidate, exist_ok=False)
-            return candidate
-        except FileExistsError:
-            continue
-    raise RuntimeError("H3 PNG export could not allocate a unique output folder.")
-
-
-def _write_png(path: str, image: Any, compression: int,
-               metadata: dict[str, Any]) -> None:
-    if Image is None or PngImagePlugin is None or torch is None:
-        raise RuntimeError("H3 PNG export requires Pillow and torch.")
-    if not torch.is_tensor(image) or image.ndim != 3 or image.shape[-1] < 3:
-        raise ValueError(
-            "H3 PNG export expected one [height,width,channels] image; got %r." %
-            (getattr(image, "shape", None),))
-    pixels = (torch.clamp(image[..., :3], 0.0, 1.0) * 255.0)
-    pixels = pixels.round().to(device="cpu", dtype=torch.uint8).numpy()
-    pnginfo = PngImagePlugin.PngInfo()
-    for key, value in metadata.items():
-        if value is not None:
-            pnginfo.add_text(str(key), str(value))
-    temporary = "%s.%s.tmp" % (path, uuid.uuid4().hex)
-    try:
-        Image.fromarray(pixels).save(
-            temporary, format="PNG", compress_level=int(compression),
-            pnginfo=pnginfo)
-        os.replace(temporary, path)
-    finally:
-        _safe_unlink(temporary)
-
-
-class MiniMaxH3ChainExportPNG:
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "manifest": (MANIFEST_TYPE, {
-                    "tooltip": "Completed or partial manifest from Loop End or "
-                               "Manifest Load. Checkpoint latents are decoded "
-                               "scene by scene; the H.264 segments are not used."}),
-                "video_vae": ("VAE", {
-                    "tooltip": "The same MiniMax H3 video VAE used for the "
-                               "original render. Decode precision and VAE "
-                               "settings determine whether regenerated pixels "
-                               "exactly match the first decode."}),
-                "export_name": ("STRING", {
-                    "default": "png_sequence",
-                    "tooltip": "Folder name under output/<run>/frames. "
-                               "An existing folder is never overwritten; a "
-                               "numbered sibling is created automatically."}),
-                "first_frame_number": ("INT", {
-                    "default": 1, "min": 0, "max": 999999999,
-                    "tooltip": "Number used by the first exported file. Frames "
-                               "then continue across scene boundaries without "
-                               "resetting."}),
-                "png_compression": ("INT", {
-                    "default": 4, "min": 0, "max": 9,
-                    "tooltip": "Lossless PNG compression effort. 0 is fastest "
-                               "and largest; 9 is slowest and smallest. It does "
-                               "not change pixels."}),
-                "embed_workflow": ("BOOLEAN", {
-                    "default": True,
-                    "tooltip": "Embed the archived ComfyUI workflow, API graph, "
-                               "effective plan, and chain manifest in the first "
-                               "PNG. Scene prompt metadata is embedded in the "
-                               "first frame of every scene."}),
-            },
-        }
-
-    RETURN_TYPES = ("STRING", "INT", "STRING")
-    RETURN_NAMES = ("output_directory", "frame_count", "status")
-    OUTPUT_TOOLTIPS = (
-        "Absolute folder containing the continuous PNG sequence and export.json.",
-        "Total number of delivered frames written across all decoded scenes.",
-        "Export folder, scene count, frame count, and frame-number range.",
-    )
-    FUNCTION = "export"
-    OUTPUT_NODE = True
-    CATEGORY = "conditioning/minimax/contex_loop"
-    DESCRIPTION = ("Re-decode every saved H3 video checkpoint with the selected "
-                   "VAE, remove each scene's repeated context overlap, and write "
-                   "a continuous lossless PNG sequence without retaining the "
-                   "whole production in memory.")
-
-    @classmethod
-    def IS_CHANGED(cls, *args, **kwargs):
-        return float("NaN")
-
-    def export(self, manifest, video_vae, export_name, first_frame_number,
-               png_compression, embed_workflow):
-        if _st_load is None or torch is None:
-            raise RuntimeError(
-                "H3 PNG export requires safetensors and torch.")
-        segments = _checkpoint_export_segments(manifest)
-        output_dir = _new_export_directory(manifest, export_name)
-        partial_path = os.path.join(output_dir, "export.partial.json")
-        final_path = os.path.join(output_dir, "export.json")
-        frame_number = int(first_frame_number)
-        first_number = frame_number
-        written = 0
-        clip_records = []
-        archive_metadata = (_archive_media_metadata(manifest.get("archives"))
-                            if bool(embed_workflow) else {})
-        manifest_metadata = json.dumps(
-            manifest, ensure_ascii=False, separators=(",", ":"))
-
-        for segment in segments:
-            index = int(segment["index"])
-            checkpoint = _absolute_output_path(segment["checkpoint"])
-            tensors = _st_load(checkpoint)
-            video = tensors.get("video")
-            if video is None:
-                raise ValueError(
-                    "H3 PNG export checkpoint for clip %d has no video latent." %
-                    index)
-            images = video_vae.decode(video)
-            if not torch.is_tensor(images):
-                raise ValueError(
-                    "H3 PNG export VAE returned %r instead of an image tensor." %
-                    type(images))
-            if images.ndim == 5:
-                images = images.reshape(
-                    -1, images.shape[-3], images.shape[-2], images.shape[-1])
-            if images.ndim != 4:
-                raise ValueError(
-                    "H3 PNG export VAE returned image shape %s; expected "
-                    "[frames,height,width,channels]." % (tuple(images.shape),))
-
-            raw_frames = int(segment["raw_frames"])
-            delivered_frames = int(segment["delivered_frames"])
-            trim_frames = raw_frames - delivered_frames
-            if int(images.shape[0]) != raw_frames:
-                raise ValueError(
-                    "H3 PNG export decoded %d frames for clip %d; its manifest "
-                    "requires %d raw frames before trimming %d overlap frames." %
-                    (int(images.shape[0]), index, raw_frames, trim_frames))
-            images = images[trim_frames:trim_frames + delivered_frames]
-            clip_first = frame_number
-            prompt = str(segment.get("prompt") or "")
-            scene_metadata = json.dumps({
-                "index": index,
-                "id": str(segment.get("id") or "clip_%04d" % index),
-                "prompt_prefix": str(segment.get("prompt_prefix") or ""),
-                "scene_prompt": str(segment.get("scene_prompt") or ""),
-                "prompt": prompt,
-                "prompt_hash": str(segment.get("prompt_hash") or ""),
-                "seed": str(segment.get("seed") or ""),
-                "raw_frames": raw_frames,
-                "delivered_frames": delivered_frames,
-                "trim_frames": trim_frames,
-            }, ensure_ascii=False, separators=(",", ":"))
-
-            for scene_frame, image in enumerate(images):
-                filename = "frame_%08d.png" % frame_number
-                png_metadata = {
-                    "h3_run_name": str(manifest.get("run_name") or ""),
-                    "h3_clip_index": str(index),
-                    "h3_clip_frame": str(scene_frame + 1),
-                    "h3_frame_number": str(frame_number),
-                    "h3_prompt_hash": str(segment.get("prompt_hash") or ""),
-                }
-                if scene_frame == 0:
-                    png_metadata["h3_scene"] = scene_metadata
-                    png_metadata["h3_prompt"] = prompt
-                if written == 0 and bool(embed_workflow):
-                    png_metadata.update(archive_metadata)
-                    png_metadata["h3_manifest"] = manifest_metadata
-                _write_png(
-                    os.path.join(output_dir, filename), image,
-                    int(png_compression), png_metadata)
-                frame_number += 1
-                written += 1
-
-            clip_records.append({
-                "index": index,
-                "id": str(segment.get("id") or "clip_%04d" % index),
-                "checkpoint": segment["checkpoint"],
-                "prompt": prompt,
-                "prompt_hash": str(segment.get("prompt_hash") or ""),
-                "seed": segment.get("seed"),
-                "trim_frames": trim_frames,
-                "delivered_frames": delivered_frames,
-                "first_frame_number": clip_first,
-                "last_frame_number": frame_number - 1,
-            })
-            progress = {
-                "format": "h3_chain_png_export_v1",
-                "complete": False,
-                "run_name": manifest.get("run_name"),
-                "source_manifest_format": manifest.get("format"),
-                "first_frame_number": first_number,
-                "frame_count": written,
-                "clips": clip_records,
-                "archives": manifest.get("archives", {}),
-            }
-            _atomic_json(partial_path, progress)
-            del images, video, tensors
-
-        export_record = {
-            "format": "h3_chain_png_export_v1",
-            "complete": True,
-            "run_name": manifest.get("run_name"),
-            "source_manifest_format": manifest.get("format"),
-            "source_plan_hash": manifest.get("plan_hash"),
-            "first_frame_number": first_number,
-            "last_frame_number": frame_number - 1,
-            "frame_count": written,
-            "clips": clip_records,
-            "archives": manifest.get("archives", {}),
-        }
-        _atomic_json(final_path, export_record)
-        _safe_unlink(partial_path)
-        status = ("exported %d clips / %d PNG frames (%d..%d) -> %s" %
-                  (len(segments), written, first_number, frame_number - 1,
-                   output_dir))
-        _LOG.info("H3 Chain %s", status)
-        return {"ui": {"text": [status]},
-                "result": (output_dir, written, status)}
-
-
-class MiniMaxH3ChainAssemble:
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "manifest": (MANIFEST_TYPE, {
-                    "tooltip": "Completed manifest from Loop End or Manifest "
-                               "Load. Every segment file is verified before "
-                               "joining."}),
-                "audio_source": (["plan", "source", "generated", "none"],
-                                 {
-                                     "default": "plan",
-                                     "tooltip": "plan follows the plan's audio "
-                                                "mode; source muxes the external "
-                                                "track; generated joins saved "
-                                                "delivered scene audio; none "
-                                                "creates a silent MP4."}),
-                "filename": ("STRING", {
-                    "default": "final",
-                    "tooltip": "Final MP4 basename inside this chain's output "
-                               "folder. The .mp4 extension is added "
-                               "automatically."}),
-                "audio_bitrate": ("INT", {
-                    "default": 256, "min": 64, "max": 512,
-                    "tooltip": "AAC bitrate in kilobits per second for the "
-                               "final mux. It does not re-encode the saved H.264 "
-                               "video segments."}),
-            },
-            "optional": {
-                "source_audio": ("AUDIO", {
-                    "tooltip": "Full original source track. Required when "
-                               "audio_source resolves to source; it is trimmed "
-                               "or safely silent-padded to the final duration."}),
-            },
-        }
-
-    RETURN_TYPES = ("STRING",)
-    RETURN_NAMES = ("video_path",)
-    OUTPUT_TOOLTIPS = (
-        "Absolute path of the assembled final MP4.",
-    )
-    FUNCTION = "assemble"
-    OUTPUT_NODE = True
-    CATEGORY = "conditioning/minimax/contex_loop"
-    DESCRIPTION = ("Stream-copy saved H3 segments into one MP4 and mux either "
-                   "the original source track or checkpointed generated audio.")
-
-    @classmethod
-    def IS_CHANGED(cls, *args, **kwargs):
-        return float("NaN")
-
-    def assemble(self, manifest, audio_source, filename, audio_bitrate,
-                 source_audio=None, publish_review=True):
-        segments = _validate_manifest(manifest)
-        prelude = _validate_prelude(manifest)
-        selected = audio_source
-        if selected == "plan":
-            mode = manifest["compatibility"]["audio_mode"]
-            selected = ("source" if mode in
-                        ("source_track", "source_plus_timeline")
-                        else "generated")
-        audio = None
-        if selected == "source":
-            _validate_source_audio_hash(
-                manifest["compatibility"], source_audio,
-                "H3 Chain Assemble")
-            waveform, sample_rate = _validate_audio(
-                source_audio, "H3 Chain Assemble source audio")
-            required_samples = int(round(
-                int(manifest["total_delivered_frames"]) /
-                float(FPS) * sample_rate))
-            if int(waveform.shape[-1]) < required_samples:
-                if manifest["compatibility"].get(
-                        "source_audio_silent_padding") and _audio_is_silent(waveform):
-                    audio = _pad_audio_to_samples(
-                        source_audio, required_samples,
-                        "H3 Chain Assemble silent placeholder audio")
-                else:
-                    raise ValueError(
-                        "H3 Chain Assemble source audio has %d samples; at least "
-                        "%d are required for %d video frames." %
-                        (int(waveform.shape[-1]), required_samples,
-                         int(manifest["total_delivered_frames"])))
+            if source_audio is None:
+                audio_source = "none"
             else:
-                audio = source_audio
-        elif selected == "generated":
-            audio = _generated_audio(manifest)
-        elif selected != "none":
-            raise ValueError("Unknown H3 chain assembly audio source %r."
-                             % selected)
-        extension_frames = int(manifest["total_delivered_frames"])
-        prelude_frames = int(prelude["frame_count"]) if prelude is not None else 0
-        total_output_frames = prelude_frames + extension_frames
-        if audio is not None and prelude is not None:
-            audio = _audio_with_prelude(audio, extension_frames, prelude)
-
-        run_name = _safe_name(manifest.get("run_name"), "h3_chain")
-        run_dir = os.path.join(_output_root(), run_name)
-        final_dir = os.path.join(run_dir, "final")
-        os.makedirs(final_dir, exist_ok=True)
-        final_name = _safe_name(filename, "final")
-        final_path = os.path.join(final_dir, final_name + ".mp4")
-        concat_path = os.path.join(final_dir, ".concat.txt")
-        video_tmp = os.path.join(final_dir, ".video.tmp.mp4")
-        final_tmp = os.path.join(final_dir, ".final.tmp.mp4")
-        wav_tmp = os.path.join(final_dir, ".audio.tmp.wav")
-        metadata_tmp = os.path.join(final_dir, ".metadata.tmp.txt")
-
-        segment_paths = []
-        delivered_frames = []
-        if prelude is not None:
-            segment_paths.append(_absolute_output_path(prelude["video"]))
-            delivered_frames.append(prelude_frames)
-        for item in segments:
-            if not item.get("segment"):
-                raise ValueError(
-                    "H3 chain scene %s was saved without a video (latent-only checkpoint), so there is "
-                    "nothing to assemble. Connect refined images to Save Scene's delivery_images or set "
-                    "the Plan's base_preview=true." % item.get("index", "?"))
-            path = _absolute_output_path(item["segment"])
-            if not os.path.isfile(path):
-                raise FileNotFoundError("H3 chain segment is missing: %s" % path)
-            segment_paths.append(path)
-            delivered_frames.append(int(item["delivered_frames"]))
-        ffmpeg = shutil.which("ffmpeg")
-        if not ffmpeg and av is None:
-            raise RuntimeError(
-                "H3 Chain Assemble found neither an ffmpeg executable nor "
-                "PyAV. Install ffmpeg or restore ComfyUI's av package.")
-
-        for temporary in (video_tmp, final_tmp, wav_tmp, metadata_tmp):
-            if os.path.exists(temporary):
-                os.unlink(temporary)
-        backend = "ffmpeg"
-        try:
-            media_metadata = _manifest_media_metadata(manifest)
-            if ffmpeg:
-                with open(concat_path, "w", encoding="utf-8") as handle:
-                    for path in segment_paths:
-                        escaped = path.replace("\\", "\\\\").replace(
-                            "'", "'\\''")
-                        handle.write("file '%s'\n" % escaped)
-                _write_ffmetadata(metadata_tmp, media_metadata)
-                _run_ffmpeg([
-                    ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i",
-                    concat_path, "-f", "ffmetadata", "-i", metadata_tmp,
-                    "-map", "0:v:0", "-map_metadata", "1", "-c", "copy",
-                    "-movflags", "use_metadata_tags+faststart", video_tmp,
-                ])
-            else:
-                backend = "PyAV fallback"
-                _LOG.warning(
-                    "H3 Chain ffmpeg executable not found; assembling with "
-                    "the built-in PyAV stream-copy fallback")
-                _pyav_concat_video(
-                    segment_paths, delivered_frames, video_tmp, media_metadata)
-
-            if audio is None:
-                os.replace(video_tmp, final_tmp)
-            elif ffmpeg:
-                _write_wav(audio, wav_tmp)
-                _run_ffmpeg([
-                    ffmpeg, "-y", "-i", video_tmp, "-i", wav_tmp,
-                    "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
-                    "-c:a", "aac", "-b:a", "%dk" % int(audio_bitrate),
-                    "-t", "%.9f" % (total_output_frames / float(FPS)),
-                    "-map_metadata", "0",
-                    "-movflags", "use_metadata_tags+faststart", final_tmp,
-                ])
-            else:
-                _pyav_mux_audio(
-                    video_tmp, audio, final_tmp, int(audio_bitrate),
-                    total_output_frames)
-            os.replace(final_tmp, final_path)
-        finally:
-            for temporary in (concat_path, video_tmp, final_tmp, wav_tmp,
-                              metadata_tmp):
-                if os.path.exists(temporary):
-                    os.unlink(temporary)
-
-        status = "assembled %d generated clips%s with %s -> %s" % (
-            len(segments), " + existing-video prelude" if prelude else "",
-            backend, final_path)
-        _LOG.info("H3 Chain %s", status)
-        if publish_review:
-            _publish_final_review_preview(manifest, final_path, status)
-        return {
-            "ui": {
-                "text": [status],
-                "videos": [_video_output_item(final_path)],
-            },
-            "result": (final_path,),
-        }
-
-
-def _assemble_review_partial(
-    state: dict[str, Any],
-    segment: dict[str, Any],
-    audio_source: str,
-    source_audio: dict[str, Any] | None,
-) -> tuple[str, str]:
-    manifest = _partial_manifest(state, segment)
-    index = int(segment["index"])
-    partial_dir = os.path.join(_run_dir(state["plan"]), "partial")
-    manifest_path = os.path.join(
-        partial_dir, "through_clip_%04d.manifest.json" % index)
-    _atomic_json(manifest_path, manifest)
-
-    selected = {
-        "checkpointed": "generated",
-        "source": "source",
-        "none": "none",
-    }.get(str(audio_source))
-    if selected is None:
-        raise ValueError("Unknown H3 partial audio source %r." % audio_source)
-
-    assembler = MiniMaxH3ChainAssemble()
-    filename = "partial_through_clip_%04d" % index
-    warning = ""
-    try:
-        result = assembler.assemble(
-            manifest, selected, filename, 192, source_audio)
-    except Exception as audio_error:
-        if selected == "none":
-            raise
-        _LOG.warning(
-            "H3 Chain partial audio assembly failed; saving silent video: %s",
-            audio_error)
-        result = assembler.assemble(
-            manifest, "none", filename, 192, source_audio)
-        warning = "audio unavailable, so the partial video is silent (%s)" % audio_error
-    return str(result["result"][0]), warning
-
-
-async def _submit_review_decision(request):
-    try:
-        body = await request.json()
-    except Exception:
-        return web.json_response({"error": "Expected a JSON request body."},
-                                 status=400)
-    token = str(body.get("token") or "")
-    pending = _PENDING_REVIEWS.get(token)
-    if pending is None:
-        return web.json_response(
-            {"error": "This H3 review is no longer pending."}, status=404)
-    future = pending["future"]
-    if future.done():
-        return web.json_response(
-            {"error": "This H3 review already has a decision."}, status=409)
-
-    action = str(body.get("action") or "")
-    if action not in ("approve", "retry", "reroll", "stop"):
-        return web.json_response({"error": "Unknown review action."}, status=400)
-
-    decision: dict[str, Any] = {"action": action}
-    if action in ("retry", "reroll"):
-        scene_prompt = str(body.get("scene_prompt") or "").strip()
-        prompt_prefix = str(
-            pending.get("public", {}).get("prompt_prefix") or "").strip()
-        if not scene_prompt and not prompt_prefix:
-            return web.json_response(
-                {"error": "Retry requires a scene prompt or shared prompt."},
-                status=400)
-        if len(scene_prompt) > 200000:
-            return web.json_response(
-                {"error": "The retry prompt is too large."}, status=400)
-        if action == "reroll":
-            seed = secrets.randbits(64)
-            while seed == int(pending["current_seed"]):
-                seed = secrets.randbits(64)
-        else:
-            try:
-                seed = int(str(body.get("seed")))
-            except (TypeError, ValueError):
-                return web.json_response(
-                    {"error": "The retry seed must be an integer."}, status=400)
-            if seed < 0 or seed > MAX_SEED:
-                return web.json_response(
-                    {"error": "The retry seed is outside the uint64 range."},
-                    status=400)
-        decision = {
-            "action": "retry",
-            "scene_prompt": scene_prompt,
-            "seed": seed,
-        }
-
-    def resolve_on_execution_loop():
-        if not future.done():
-            future.set_result(decision)
-
-    try:
-        pending["loop"].call_soon_threadsafe(resolve_on_execution_loop)
-    except RuntimeError:
-        return web.json_response(
-            {"error": "This H3 review execution loop is no longer running."},
-            status=409)
-    return web.json_response({
-        "ok": True,
-        "action": decision["action"],
-        "seed": str(decision.get("seed", pending["current_seed"])),
-    })
-
-
-async def _list_pending_reviews(_request):
-    reviews = []
-    # HTTP and execution can run on different threads/loops. Snapshot first so
-    # a review resolving during recovery cannot invalidate this iteration and
-    # turn a browser's reconnect GET into an intermittent 500 response.
-    for item in list(_PENDING_REVIEWS.values()):
-        if item["future"].done():
-            continue
-        payload = dict(item["public"])
-        payload["server_now"] = time.time()
-        reviews.append(payload)
-    return web.json_response({"reviews": reviews})
-
-
-async def _list_saved_checkpoints(request):
-    run_name = _safe_name(request.query.get("run_name", ""), "")
-    if not run_name:
-        return web.json_response(
-            {"error": "A non-empty H3 chain run_name is required."}, status=400)
-    run_dir = os.path.join(_output_root(), run_name)
-    checkpoint_dir = os.path.join(run_dir, "checkpoints")
-    # Recovery remains able to read runs made before the direct output layout.
-    # New executions never write through this legacy branch.
-    if not os.path.isdir(checkpoint_dir):
-        legacy_run_dir = os.path.join(_output_root(), "h3_chains", run_name)
-        legacy_checkpoint_dir = os.path.join(legacy_run_dir, "checkpoints")
-        if os.path.isdir(legacy_checkpoint_dir):
-            run_dir = legacy_run_dir
-            checkpoint_dir = legacy_checkpoint_dir
-    checkpoints = []
-    if os.path.isdir(checkpoint_dir):
-        for filename in sorted(os.listdir(checkpoint_dir)):
-            match = re.fullmatch(r"clip_(\d{4})\.json", filename)
-            if match is None:
-                continue
-            try:
-                metadata = _read_json(os.path.join(checkpoint_dir, filename))
-                segment = metadata.get("segment")
-                if not isinstance(segment, dict):
-                    continue
-                index = int(segment.get("index", int(match.group(1))))
-                if index != int(match.group(1)):
-                    continue
-                segment_value = segment.get("segment")
-                segment_path = (
-                    _absolute_output_path(segment_value)
-                    if isinstance(segment_value, str) and segment_value else None
+                audio_source = "source"
+                assembly_manifest = dict(
+                    manifest,
+                    compatibility=dict(manifest["compatibility"], source_audio_hash=_chain._audio_fingerprint(source_audio)),
                 )
-                checkpoint_path = _absolute_output_path(segment["checkpoint"])
-                ready = os.path.isfile(checkpoint_path)
-                item = {
-                    "scene": index,
-                    "scene_id": str(segment.get("id") or "clip_%04d" % index),
-                    "resume_scene": index + 1,
-                    "ready": ready,
-                }
-                if segment_path and os.path.isfile(segment_path):
-                    item["video"] = _video_output_item(segment_path)
-                partial_path = os.path.join(
-                    run_dir, "final",
-                    "partial_through_clip_%04d.mp4" % index)
-                if os.path.isfile(partial_path):
-                    item["partial_video"] = _video_output_item(partial_path)
-                checkpoints.append(item)
-            except (OSError, TypeError, ValueError, json.JSONDecodeError,
-                    KeyError):
-                continue
-    return web.json_response({
-        "run_name": run_name,
-        "checkpoints": checkpoints,
-    })
-
-
-async def _list_studio_gallery(request):
-    """Return persistent Studio outputs independently of ComfyUI history."""
-    output_root = os.path.abspath(_output_root())
-    index_path = os.path.join(output_root, "Sexy AI Studio", "gallery-index.json")
-    try:
-        with open(index_path, "r", encoding="utf-8") as index_file:
-            gallery_index = json.load(index_file)
-    except (OSError, ValueError, TypeError):
-        gallery_index = {}
-    items = []
-    video_extensions = {".mp4", ".webm", ".mov", ".mkv"}
-    image_extensions = {".png", ".jpg", ".jpeg", ".webp"}
-
-    def add_file(file_path, kind):
-        relative = os.path.relpath(file_path, output_root)
-        subfolder = os.path.dirname(relative)
-        key = "%s:%s/%s" % (
-            kind, subfolder.replace("\\", "/"), os.path.basename(file_path))
-        indexed = gallery_index.get(key.lower(), {})
-        items.append({
-            "filename": os.path.basename(file_path),
-            "subfolder": subfolder,
-            "kind": kind,
-            "created_at": os.path.getmtime(file_path),
-            "prompt_id": indexed.get("promptId"),
-            "metadata": indexed.get("metadata"),
-        })
-
-    # Current Simple H3 runs live directly under output/<run_name>/final.
-    # Keep scanning the legacy output/h3_chains tree as well so older gallery
-    # items remain visible after this layout migration.
-    for entry in os.listdir(output_root):
-        run_root = os.path.join(output_root, entry)
-        if not os.path.isdir(run_root):
-            continue
-        candidate_roots = (
-            [os.path.join(run_root, "final")]
-            if entry != "h3_chains" else
-            [os.path.join(run_root, name, "final")
-             for name in os.listdir(run_root)
-             if os.path.isdir(os.path.join(run_root, name))]
+        result = super().assemble(
+            manifest=assembly_manifest,
+            audio_source=audio_source,
+            filename=final_name,
+            audio_bitrate=256,
+            source_audio=source_audio,
+            publish_review=bool(save_output),
         )
-        for final_root in candidate_roots:
-            if not os.path.isdir(final_root):
-                continue
-            for filename in os.listdir(final_root):
-                file_path = os.path.join(final_root, filename)
-                if (os.path.isfile(file_path) and
-                        os.path.splitext(filename)[1].lower() in video_extensions):
-                    add_file(file_path, "video")
+        if save_output:
+            return result
 
-    for folder_name, extensions, kind in (
-            ("SexyAI_Studio", image_extensions, "image"),
-            ("_sexyai_editor", video_extensions, "video")):
-        folder = os.path.join(output_root, folder_name)
-        if not os.path.isdir(folder):
-            continue
-        for filename in os.listdir(folder):
-            file_path = os.path.join(folder, filename)
-            if (os.path.isfile(file_path) and
-                    os.path.splitext(filename)[1].lower() in extensions):
-                add_file(file_path, kind)
-
-    items.sort(key=lambda item: (
-        float(item["created_at"]), item["filename"]), reverse=True)
-    return web.json_response({"results": items[:300]})
-
-
-async def _save_studio_gallery_index(request):
-    """Persist Studio media-to-plan metadata across ComfyUI restarts."""
-    try:
-        payload = await request.json()
-        entries = payload.get("entries")
-        if not isinstance(entries, dict) or len(entries) > 1000:
-            raise ValueError("Invalid gallery index")
-        safe_entries = {
-            str(key).lower(): value for key, value in entries.items()
-            if isinstance(key, str) and isinstance(value, dict)
+        final_path = os.path.abspath(result["result"][0])
+        preview_path = self._temporary_preview_path(manifest)
+        os.replace(final_path, preview_path)
+        if not bool(preserve_recovery):
+            self._remove_completed_run(manifest, keep_path=preview_path)
+        status = "temporary final preview ready"
+        _chain._publish_final_review_preview(manifest, preview_path, status)
+        return {
+            "ui": {"text": [status], "videos": [_chain._video_output_item(preview_path)]},
+            "result": (preview_path,),
         }
-        index_path = os.path.join(
-            os.path.abspath(_output_root()), "Sexy AI Studio", "gallery-index.json")
-        os.makedirs(os.path.dirname(index_path), exist_ok=True)
-        temporary = index_path + ".tmp"
-        with open(temporary, "w", encoding="utf-8") as index_file:
-            json.dump(safe_entries, index_file, ensure_ascii=False, indent=2)
-        os.replace(temporary, index_path)
-        return web.json_response({"saved": len(safe_entries)})
-    except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
-        return web.json_response({"error": str(error)}, status=400)
 
 
-if (PromptServer is not None and web is not None and
-        getattr(PromptServer, "instance", None) is not None):
-    PromptServer.instance.routes.post(
-        "/simple_h3_chain/review")(_submit_review_decision)
-    PromptServer.instance.routes.get(
-        "/simple_h3_chain/reviews")(_list_pending_reviews)
-    PromptServer.instance.routes.get(
-        "/simple_h3_chain/checkpoints")(_list_saved_checkpoints)
-    PromptServer.instance.routes.get(
-        "/simple_h3_chain/gallery")(_list_studio_gallery)
-    PromptServer.instance.routes.post(
-        "/simple_h3_chain/gallery/index")(_save_studio_gallery_index)
+class SimpleMagi2OptionalLoraLoader:
+    """Optional LoRA loader supporting BOTH MAGI2_HOME_MODEL dicts and ComfyUI MODEL patchers."""
+
+    def __init__(self):
+        self.loaded_lora = None
+
+    @staticmethod
+    def _magi2_loras():
+        names = list(folder_paths.get_filename_list("loras"))
+        magi2_lora_dir = os.path.join(folder_paths.models_dir, "magi2", "loras")
+        if os.path.isdir(magi2_lora_dir):
+            for root, _, files in os.walk(magi2_lora_dir):
+                for f in sorted(files):
+                    if f.endswith(".safetensors"):
+                        rel = os.path.relpath(os.path.join(root, f), magi2_lora_dir).replace("\\", "/")
+                        entry = f"magi2/{rel}"
+                        if entry not in names:
+                            names.append(entry)
+        return ["None", *names]
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "model": (ANY_MODEL, {"tooltip": "Connect either MAGI2_HOME_MODEL or ComfyUI MODEL."}),
+                "lora_name": (cls._magi2_loras(),),
+                "strength_model": ("FLOAT", {"default": 1.0, "min": -100.0, "max": 100.0, "step": 0.01}),
+            },
+            "optional": {
+                "skip_layers": ("STRING", {"default": "", "tooltip": "MAGI-2 layers (0-39) to skip, e.g. 0,1,38,39."}),
+            },
+        }
+
+    RETURN_TYPES = (ANY_MODEL,)
+    RETURN_NAMES = ("model",)
+    FUNCTION = "load_optional_lora"
+    CATEGORY = "MAGI-2/Simple Chain/Loaders"
+
+    def load_optional_lora(self, model, lora_name, strength_model, skip_layers=""):
+        if str(lora_name).strip().lower() == "none" or float(strength_model) == 0.0:
+            return (model,)
+
+        # 1. Native MAGI2_HOME_MODEL dict from ComfyUI-MAGI2-Mamad
+        if isinstance(model, dict) and "experts" in model:
+            import nodes as comfy_nodes
+            cls = comfy_nodes.NODE_CLASS_MAPPINGS.get("MAGI2HomeLoadLoRA")
+            if cls is None:
+                raise RuntimeError("ComfyUI-MAGI2-Mamad is required to load LoRAs onto MAGI2_HOME_MODEL.")
+            return cls().load(model, lora_name, float(strength_model), skip_layers=skip_layers)
+
+        # 2. MAGI-2 KSampler ModelPatcher from 'MAGI-2 Home for KSampler'
+        if hasattr(getattr(model, "model", None), "home"):
+            import nodes as comfy_nodes
+            cls = comfy_nodes.NODE_CLASS_MAPPINGS.get("MAGI2HomeLoadLoRAModel")
+            if cls is not None:
+                return cls().load(model, lora_name, float(strength_model), skip_layers=skip_layers)
+
+        # 3. Standard ComfyUI ModelPatcher fallback
+        lora_path = folder_paths.get_full_path_or_raise("loras", lora_name)
+        lora, lora_metadata = None, None
+        if self.loaded_lora is not None and self.loaded_lora[0] == lora_path:
+            _, lora, lora_metadata = self.loaded_lora
+        if lora is None:
+            lora, lora_metadata = comfy.utils.load_torch_file(lora_path, safe_load=True, return_metadata=True)
+            self.loaded_lora = (lora_path, lora, lora_metadata)
+        patched, _ = comfy.sd.load_lora_for_models(model, None, lora, float(strength_model), 0.0, lora_metadata=lora_metadata)
+        return (patched,)
 
 
-CHAIN_NODE_CLASS_MAPPINGS = {
-    "MiniMaxH3ChainPlan": MiniMaxH3ChainPlan,
-    "MiniMaxH3ChainScenePromptEditor": MiniMaxH3ChainScenePromptEditor,
-    "MiniMaxH3ReferenceVideoPrepare": MiniMaxH3ReferenceVideoPrepare,
-    "MiniMaxH3ChainExternalVideo": MiniMaxH3ChainExternalVideo,
-    "MiniMaxH3ChainLoopStart": MiniMaxH3ChainLoopStart,
-    "MiniMaxH3ChainCurrent": MiniMaxH3ChainCurrent,
-    "MiniMaxH3ChainContext": MiniMaxH3ChainContext,
-    "MiniMaxH3ChainSegmentSave": MiniMaxH3ChainSegmentSave,
-    "MiniMaxH3ChainReview": MiniMaxH3ChainReview,
-    "MiniMaxH3ChainLoopEnd": MiniMaxH3ChainLoopEnd,
-    "MiniMaxH3ChainManifestLoad": MiniMaxH3ChainManifestLoad,
-    "MiniMaxH3ChainExportPNG": MiniMaxH3ChainExportPNG,
-    "MiniMaxH3ChainAssemble": MiniMaxH3ChainAssemble,
+class SimpleMagi2DirectEditPreview:
+    """Encode and preview a single-pass MAGI-2 clip with frame-exact audio."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "images": ("IMAGE",),
+                "fps": ("FLOAT", {"default": 12.5, "min": 1.0, "max": 120.0, "step": 0.5}),
+                "filename": ("STRING", {"default": "%date:yyyy-MM-dd%_magi2_preview"}),
+                "save_output": ("BOOLEAN", {"default": True}),
+                "show_preview": ("BOOLEAN", {"default": True}),
+            },
+            "optional": {
+                "preview_output_subfolder": ("STRING", {"default": ""}),
+                "audio": ("AUDIO",),
+            },
+            "hidden": {"prompt": "PROMPT", "extra_pnginfo": "EXTRA_PNGINFO", "unique_id": "UNIQUE_ID"},
+        }
+
+    RETURN_TYPES = ("IMAGE", "STRING", "STRING")
+    RETURN_NAMES = ("images", "video_path", "status")
+    FUNCTION = "preview"
+    OUTPUT_NODE = True
+    CATEGORY = "MAGI-2/Simple Chain/Preview"
+
+    @classmethod
+    def IS_CHANGED(cls, *args, **kwargs):
+        return float("NaN")
+
+    def preview(
+        self, images, fps, filename, save_output, show_preview, audio=None,
+        prompt=None, extra_pnginfo=None, unique_id=None, preview_output_subfolder="",
+    ):
+        frame_rate = float(fps)
+        height, width = int(images.shape[1]), int(images.shape[2])
+        if not bool(save_output) and not bool(show_preview):
+            return {"ui": {"text": ["Preview disabled"]}, "result": (images, "", "Preview disabled")}
+
+        output_preview = bool(str(preview_output_subfolder).strip())
+        root = folder_paths.get_output_directory() if (bool(save_output) or output_preview) else folder_paths.get_temp_directory()
+        subfolder = (
+            _chain._safe_name(str(preview_output_subfolder).strip())
+            if output_preview else os.path.join("video", "magi2_preview")
+        )
+        directory = os.path.join(root, subfolder)
+        os.makedirs(directory, exist_ok=True)
+        base = _chain._safe_name(_expand_date_tokens(str(filename)), "magi2_preview")
+        if bool(save_output):
+            path = os.path.join(directory, base + ".mp4")
+            ver = 2
+            while os.path.exists(path):
+                path = os.path.join(directory, f"{base}_v{ver}.mp4")
+                ver += 1
+        else:
+            path = os.path.join(directory, f"preview_{_chain._safe_name(str(unique_id or 'preview'), 'preview')}.mp4")
+
+        tx = uuid.uuid4().hex
+        silent = os.path.join(directory, f".{tx}.silent.mp4")
+        wav_path = os.path.join(directory, f".{tx}.wav")
+        muxed = os.path.join(directory, f".{tx}.muxed.mp4")
+        meta_path = os.path.join(directory, f".{tx}.meta.txt")
+        try:
+            _chain._write_segment_video(images, silent, frame_rate, 18)
+            ffmpeg = shutil.which("ffmpeg")
+            if not ffmpeg:
+                import imageio_ffmpeg
+                ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+            video_meta = {}
+            if prompt is not None:
+                video_meta["prompt"] = json.dumps(prompt)
+            if isinstance(extra_pnginfo, dict):
+                video_meta.update(extra_pnginfo)
+            _chain._write_ffmetadata(meta_path, {"comment": json.dumps(video_meta)})
+            if audio is None:
+                _chain._run_ffmpeg([
+                    ffmpeg, "-y", "-i", silent, "-i", meta_path,
+                    "-map", "0:v:0", "-map_metadata", "1", "-c:v", "copy", "-movflags", "+faststart", muxed,
+                ])
+            else:
+                _chain._write_wav(audio, wav_path)
+                dur = float(images.shape[0]) / frame_rate
+                _chain._run_ffmpeg([
+                    ffmpeg, "-y", "-i", silent, "-i", wav_path, "-i", meta_path,
+                    "-map", "0:v:0", "-map", "1:a:0", "-map_metadata", "2",
+                    "-c:v", "copy", "-c:a", "aac", "-b:a", "256k",
+                    "-t", f"{dur:.9f}", "-movflags", "+faststart", muxed,
+                ])
+            os.replace(muxed, path)
+            status = f"MAGI-2 preview ready · {int(images.shape[0])} frames · {width}x{height} · {frame_rate:g} fps"
+            ui_res = {"text": [status]}
+            if bool(show_preview):
+                ui_res["videos"] = [{
+                    "filename": os.path.basename(path),
+                    "subfolder": subfolder,
+                    "type": "output" if (bool(save_output) or output_preview) else "temp",
+                }]
+            return {"ui": ui_res, "result": (images, os.path.abspath(path), status)}
+        finally:
+            for tmp in (silent, wav_path, muxed, meta_path):
+                _chain._safe_unlink(tmp)
+
+
+class SimpleMagi2DimensionsScale:
+    """Calculate a 16-pixel-aligned target canvas for MAGI-2."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "width": ("INT", {"default": 1920, "min": 1, "max": 1048576, "forceInput": True}),
+                "height": ("INT", {"default": 1080, "min": 1, "max": 1048576, "forceInput": True}),
+                "megapixels": ("FLOAT", {"default": 0.46, "min": 0.05, "max": 16.0, "step": 0.05,
+                                         "tooltip": "0.46 MP matches MAGI-2's native 896x512 area."}),
+                "multiple": ("INT", {"default": 16, "min": 2, "max": 256, "step": 2}),
+            }
+        }
+
+    RETURN_TYPES = ("INT", "INT")
+    RETURN_NAMES = ("width", "height")
+    FUNCTION = "scale"
+    CATEGORY = "MAGI-2/Simple Chain"
+
+    def scale(self, width, height, megapixels, multiple):
+        factor = math.sqrt(float(megapixels) * 1_000_000 / (int(width) * int(height)))
+        return tuple(max(int(multiple), round(int(d) * factor / int(multiple)) * int(multiple)) for d in (width, height))
+
+
+class SimpleMagi2CompactContinuousPlanJSON:
+    """Build a multi-scene MAGI-2 plan JSON from Director Chat scene_prompts or a single prompt."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "prompt": ("STRING", {"forceInput": True}),
+                "scene_count": ("INT", {"default": 2, "min": 1, "max": 16}),
+                "seconds_per_scene": ("FLOAT", {"default": 5.0, "min": 1.0, "max": 30.0, "step": 0.5}),
+            },
+            "optional": {
+                "seed": ("INT", {"default": 42, "min": 0, "max": 0xFFFFFFFF}),
+                "steps": ("INT", {"default": 16, "min": 1, "max": 100}),
+            },
+        }
+
+    RETURN_TYPES = ("STRING", "INT", "FLOAT", "STRING")
+    RETURN_NAMES = ("plan_json", "scene_count", "output_seconds", "status")
+    FUNCTION = "build"
+    CATEGORY = "MAGI-2/Simple Chain"
+
+    def build(self, prompt, scene_count, seconds_per_scene, seed=42, steps=16):
+        payload_text = str(prompt or "").strip()
+        if not payload_text:
+            raise ValueError("Compact continuous plan received an empty prompt.")
+        count = max(1, min(16, int(scene_count)))
+        scene_prompts = None
+        try:
+            parsed = json.loads(payload_text)
+            if isinstance(parsed, dict) and isinstance(parsed.get("scene_prompts"), list):
+                scene_prompts = [str(item or "").strip() for item in parsed["scene_prompts"]]
+        except json.JSONDecodeError:
+            pass
+        if scene_prompts is None:
+            scene_prompts = [payload_text] * count
+        if len(scene_prompts) != count or any(not p for p in scene_prompts):
+            raise ValueError(f"Expected {count} non-empty scene prompts; received {len(scene_prompts)}.")
+
+        sec = float(seconds_per_scene)
+        shots = [
+            {
+                "id": f"continuous_scene_{idx:03d}",
+                "duration_seconds": sec,
+                "steps": int(steps),
+                "seed": int(seed) + idx - 1,
+                "prompt": scene_prompts[idx - 1],
+            }
+            for idx in range(1, count + 1)
+        ]
+        payload = {
+            "summary": f"{count} continuous MAGI-2 scenes ({sec:.1f}s each).",
+            "director_mode": "Continuous Story",
+            "prompt_prefix": "",
+            "shots": shots,
+        }
+        total_sec = count * sec
+        return json.dumps(payload, ensure_ascii=False), count, total_sec, f"{count} scene(s) × {sec:.1f}s = {total_sec:.1f}s"
+
+
+from .chain_finish import (
+    NODE_CLASS_MAPPINGS as _FINISH_CLASSES,
+    NODE_DISPLAY_NAME_MAPPINGS as _FINISH_NAMES,
+)
+from .clip_bin import (
+    NODE_CLASS_MAPPINGS as _BIN_CLASSES,
+    NODE_DISPLAY_NAME_MAPPINGS as _BIN_NAMES,
+)
+from .previous_clip import (
+    NODE_CLASS_MAPPINGS as _PREVIOUS_CLASSES,
+    NODE_DISPLAY_NAME_MAPPINGS as _PREVIOUS_NAMES,
+)
+
+NODE_CLASS_MAPPINGS = {
+    "SimpleMagi2ChainPlan": SimpleMagi2ChainPlan,
+    "SimpleMagi2ChainLoopStart": SimpleMagi2ChainLoopStart,
+    "SimpleMagi2ExistingVideoContext": SimpleMagi2ExistingVideoContext,
+    "SimpleMagi2ChainCurrent": SimpleMagi2ChainCurrent,
+    "SimpleMagi2ChainContext": SimpleMagi2ChainContext,
+    "SimpleMagi2LoopTrim": SimpleMagi2LoopTrim,
+    "SimpleMagi2BaseContextDecode": SimpleMagi2BaseContextDecode,
+    "SimpleMagi2ChainSegmentSave": SimpleMagi2ChainSegmentSave,
+    "SimpleMagi2ChainLoopEnd": SimpleMagi2ChainLoopEnd,
+    "SimpleMagi2ChainAssemble": SimpleMagi2ChainAssemble,
+    "SimpleMagi2DirectEditPreview": SimpleMagi2DirectEditPreview,
+    "SimpleMagi2FrameGate": SimpleMagi2FrameGate,
+    "SimpleMagi2OptionalLoraLoader": SimpleMagi2OptionalLoraLoader,
+    "SimpleMagi2DimensionsScale": SimpleMagi2DimensionsScale,
+    "SimpleMagi2CompactContinuousPlanJSON": SimpleMagi2CompactContinuousPlanJSON,
+    **_BIN_CLASSES,
+    **_FINISH_CLASSES,
+    **_PREVIOUS_CLASSES,
 }
 
-CHAIN_NODE_DISPLAY_NAME_MAPPINGS = {
-    "MiniMaxH3ChainPlan": "MiniMax H3 Contex Loop Plan",
-    "MiniMaxH3ChainScenePromptEditor": "MiniMax H3 Scene Prompt Editor",
-    "MiniMaxH3ReferenceVideoPrepare": "MiniMax H3 Reference Video Prep",
-    "MiniMaxH3ChainExternalVideo": "MiniMax H3 Existing Video Context",
-    "MiniMaxH3ChainLoopStart": "MiniMax H3 Contex Loop Start",
-    "MiniMaxH3ChainCurrent": "MiniMax H3 Contex Loop Current Shot",
-    "MiniMaxH3ChainContext": "MiniMax H3 Contex Loop Context",
-    "MiniMaxH3ChainSegmentSave": "MiniMax H3 Contex Loop Segment + Checkpoint",
-    "MiniMaxH3ChainReview": "MiniMax H3 Contex Loop Review Gate",
-    "MiniMaxH3ChainLoopEnd": "MiniMax H3 Contex Loop End",
-    "MiniMaxH3ChainManifestLoad": "MiniMax H3 Contex Loop Load Manifest",
-    "MiniMaxH3ChainExportPNG": "MiniMax H3 Contex Loop Export PNG Sequence",
-    "MiniMaxH3ChainAssemble": "MiniMax H3 Contex Loop Assemble",
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "SimpleMagi2ChainPlan": "Simple MAGI-2 Chain Plan",
+    "SimpleMagi2ChainLoopStart": "Simple MAGI-2 Start / Resume",
+    "SimpleMagi2ExistingVideoContext": "Simple MAGI-2 Existing Video — Continuation Context",
+    "SimpleMagi2ChainCurrent": "Simple MAGI-2 Current Scene — Prompt / Seed / Timing",
+    "SimpleMagi2ChainContext": "Simple MAGI-2 Context — Masked AV / Clean Cut",
+    "SimpleMagi2LoopTrim": "Simple MAGI-2 Trim + Lock Audio",
+    "SimpleMagi2BaseContextDecode": "Simple MAGI-2 Base Decode — Context Tail Only",
+    "SimpleMagi2ChainSegmentSave": "Simple MAGI-2 Save Scene + Checkpoint",
+    "SimpleMagi2ChainLoopEnd": "Simple MAGI-2 Loop Until Final Scene",
+    "SimpleMagi2ChainAssemble": "Simple MAGI-2 Assemble Final Video",
+    "SimpleMagi2DirectEditPreview": "Simple MAGI-2 Direct Preview — Video + Audio",
+    "SimpleMagi2FrameGate": "Simple MAGI-2 Frame Gate — First / Last Frame",
+    "SimpleMagi2OptionalLoraLoader": "Simple MAGI-2 Load LoRA — Optional",
+    "SimpleMagi2DimensionsScale": "Simple MAGI-2 Dimensions Scale (16px)",
+    "SimpleMagi2CompactContinuousPlanJSON": "Simple MAGI-2 Compact Continuous — Scene Count",
+    **_BIN_NAMES,
+    **_FINISH_NAMES,
+    **_PREVIOUS_NAMES,
 }
+
+WEB_DIRECTORY = "./web"
+__all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "WEB_DIRECTORY"]
