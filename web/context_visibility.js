@@ -1,59 +1,52 @@
 import { app } from "../../scripts/app.js";
 
-const NODE_NAME = "SimpleH3ChainContext";
+const NODE_NAME = "SimpleMagi2ChainContext";
 
 function widget(node, name) {
     return node?.widgets?.find((item) => item?.name === name);
 }
 
-function hideWidget(item) {
-    if (!item || item._simpleH3Hidden) return;
-    item._simpleH3Hidden = true;
-    item.hidden = true;
-    item.options ??= {};
-    item.options.hidden = true;
-
-    if (!window.LiteGraph?.vueNodesMode) {
-        item._simpleH3ComputeSize = item.computeSize;
-        item._simpleH3Draw = item.draw;
-        item.computeSize = () => [0, -4];
-        item.draw = () => {};
+function setWidgetVisible(item, visible) {
+    if (!item) return;
+    if (!visible && !item._simpleMagi2Hidden) {
+        item._simpleMagi2Hidden = true;
+        item.hidden = true;
+        item.options ??= {};
+        item.options.hidden = true;
+        if (!window.LiteGraph?.vueNodesMode) {
+            item._simpleMagi2ComputeSize = item.computeSize;
+            item._simpleMagi2Draw = item.draw;
+            item.computeSize = () => [0, -4];
+            item.draw = () => {};
+        }
+        if (item.element) item.element.style.display = "none";
+    } else if (visible && item._simpleMagi2Hidden) {
+        item._simpleMagi2Hidden = false;
+        item.hidden = false;
+        item.options ??= {};
+        item.options.hidden = false;
+        if (!window.LiteGraph?.vueNodesMode) {
+            if (item._simpleMagi2ComputeSize === undefined) delete item.computeSize;
+            else item.computeSize = item._simpleMagi2ComputeSize;
+            if (item._simpleMagi2Draw === undefined) delete item.draw;
+            else item.draw = item._simpleMagi2Draw;
+            delete item._simpleMagi2ComputeSize;
+            delete item._simpleMagi2Draw;
+        }
+        if (item.element) item.element.style.display = "";
     }
-    if (item.element) item.element.style.display = "none";
-}
-
-function showWidget(item) {
-    if (!item || !item._simpleH3Hidden) return;
-    item._simpleH3Hidden = false;
-    item.hidden = false;
-    item.options ??= {};
-    item.options.hidden = false;
-
-    if (!window.LiteGraph?.vueNodesMode) {
-        if (item._simpleH3ComputeSize === undefined) delete item.computeSize;
-        else item.computeSize = item._simpleH3ComputeSize;
-        if (item._simpleH3Draw === undefined) delete item.draw;
-        else item.draw = item._simpleH3Draw;
-        delete item._simpleH3ComputeSize;
-        delete item._simpleH3Draw;
-    }
-    if (item.element) item.element.style.display = "";
 }
 
 function refresh(node) {
     const contextType = widget(node, "context_type");
-    const contextFrames = widget(node, "context_frames");
-    const audioContextFrames = widget(node, "audio_context_frames");
-    const feather = widget(node, "audio_feather_ticks");
-    if (!contextType || !feather) return;
-
-    // Both supported modes use the exact 39-frame AV boundary. Keep the legacy
-    // widgets serialized for old workflows, but remove them from the UI so they
-    // cannot suggest that another continuation path is still active.
-    hideWidget(contextFrames);
-    hideWidget(audioContextFrames);
-    if (["masked_av", "masked_cut"].includes(String(contextType.value))) showWidget(feather);
-    else hideWidget(feather);
+    if (!contextType) return;
+    const mode = String(contextType.value || "masked_av");
+    const isCut = mode === "clean_cut";
+    setWidgetVisible(widget(node, "context_frames"), !isCut);
+    setWidgetVisible(widget(node, "audio_context_frames"), mode === "video");
+    setWidgetVisible(widget(node, "audio_feather_ticks"), ["masked_av", "composed_av"].includes(mode));
+    setWidgetVisible(widget(node, "composed_memory"), mode === "composed_av");
+    setWidgetVisible(widget(node, "keystone"), ["masked_av", "composed_av"].includes(mode));
 
     const computed = node.computeSize?.();
     if (computed && node.setSize) {
@@ -63,11 +56,10 @@ function refresh(node) {
 }
 
 function mount(node) {
-    if (!node || node.comfyClass !== NODE_NAME || node._simpleH3ContextVisibility) return;
-    node._simpleH3ContextVisibility = true;
+    if (!node || node.comfyClass !== NODE_NAME || node._simpleMagi2ContextVisibility) return;
+    node._simpleMagi2ContextVisibility = true;
     const contextType = widget(node, "context_type");
     if (!contextType) return;
-
     const originalCallback = contextType.callback;
     contextType.callback = function () {
         const result = originalCallback?.apply(this, arguments);
@@ -78,7 +70,7 @@ function mount(node) {
 }
 
 app.registerExtension({
-    name: "SimpleH3Chain.contextVisibility",
+    name: "SimpleMagi2Chain.contextVisibility",
     async beforeRegisterNodeDef(nodeType, nodeData) {
         if (nodeData.name !== NODE_NAME) return;
         const created = nodeType.prototype.onNodeCreated;
