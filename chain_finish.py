@@ -6,14 +6,16 @@ from .clip_bin import CONTINUATION_SUFFIX
 from .masked_context import STILL_FRAMES
 from .stable_engine import chain_nodes as _chain
 
-
 def save_continuation(video_path, state, images, sampled_latent):
     """Save the last scene's sampled MAGI-2 AV latent and context frames next to the finished MP4."""
     from safetensors.torch import save_file
 
     compact = _chain._compact_latent(sampled_latent)
     video, audio = compact["samples"]
-    length = int(state["plan"]["compatibility"]["context_length"])
+    plan = state["plan"]
+    index = int(state.get("index", 1))
+    shot = plan["shots"][index - 1]
+    length = int(plan["compatibility"]["context_length"])
     tensors = {
         "video": video.contiguous(),
         "audio": audio.contiguous(),
@@ -22,16 +24,35 @@ def save_continuation(video_path, state, images, sampled_latent):
     keystone = _keystone_to_keep(state, video, sampled_latent)
     if keystone is not None:
         tensors["keystone_video"] = keystone.detach().cpu().contiguous()
+
+    lead = int(sampled_latent.get("magi2_lead", 0)) if isinstance(sampled_latent, dict) else 0
+    # Compute exact head_trim applied to this scene so raw_end_frame is anchored to t=0 of `audio`
+    external_first = index == 1 and bool(state.get("external_context"))
+    if index > 1 or external_first:
+        planned_trim = max(0, int(shot["raw_frames"]) - int(shot["delivered_frames"]))
+        pre_still = int(plan["compatibility"].get("pre_still_trim", 0))
+        head_trim = max(0, planned_trim - pre_still)
+    else:
+        head_trim = 0
+    delivered_frames = int(images.shape[0])
+    raw_v_frames = 1 + 4 * (int(video.shape[2]) - 1)
+    raw_end_frame = min(raw_v_frames, lead + head_trim + delivered_frames)
+    inferred_still = max(0, raw_v_frames - raw_end_frame)
+    still = int(sampled_latent.get("magi2_still", inferred_still)) if isinstance(sampled_latent, dict) else inferred_still
+
     path = str(video_path) + CONTINUATION_SUFFIX
-    still = int(sampled_latent.get("magi2_still", STILL_FRAMES)) if isinstance(sampled_latent, dict) else STILL_FRAMES
     save_file(
         tensors,
         path + ".tmp",
-        metadata={"format": "simple_magi2_continuation_v1", "magi2_still": str(still)},
+        metadata={
+            "format": "simple_magi2_continuation_v1",
+            "magi2_still": str(still),
+            "magi2_lead": str(lead),
+            "raw_end_frame": str(raw_end_frame),
+        },
     )
     os.replace(path + ".tmp", path)
     return path
-
 
 def _keystone_to_keep(state, video, sampled_latent):
     if isinstance(sampled_latent, dict) and "_simple_magi2_keystone_real" in sampled_latent:

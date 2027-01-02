@@ -174,7 +174,6 @@ def compose_previous_av_context(
     )
     return composed
 
-
 def apply_masked_av_continuation(
     target_latent: dict,
     source_latent: dict,
@@ -182,12 +181,15 @@ def apply_masked_av_continuation(
     fps: float = DEFAULT_FPS,
     audio_feather_ticks: int = 0,
     drop_still_token: bool = True,
+    vae=None,
+    source_frames: torch.Tensor | None = None,
 ) -> tuple[dict, int, int]:
     """Copy the previous generated MAGI-2 AV tail into a protected binary-masked prefix.
 
-    Because MAGI-2 appends STILL=2 near-frozen frames inside the final latent video
-    token of every generated clip, `drop_still_token=True` excludes the last 1 video
-    latent token (4 raw frames: 2 active + 2 still) and its matching audio tail tokens.
+    When `vae` and `source_frames` (decoded RGB tail after `drop_last_frames=True`) are
+    supplied, re-encodes the RGB tail from t=0 so Wan 2.2's causal 3D VAE gets a valid
+    1-frame t=0 anchor token instead of a mid-stream 4-frame delta token, eliminating
+    boundary ghosting while preserving the native EAR_VAE audio latent stream.
     Returns `(masked_latent, preserved_head_frames, source_pre_still_trim_frames)`.
     """
     import comfy.nested_tensor
@@ -203,18 +205,63 @@ def apply_masked_av_continuation(
         )
 
     fps = float(fps)
-    # Exclude the final latent token when source came from MAGI-2 sampler (holds STILL=2 frozen frames)
-    has_still = drop_still_token and int(source_latent.get("magi2_still", STILL_FRAMES)) > 0 and source_video.shape[2] > 2
-    still_video_tokens = 1 if has_still else 0
-    usable_source_steps = int(source_video.shape[2]) - still_video_tokens
+    still_count = int(source_latent.get("magi2_still", STILL_FRAMES)) if drop_still_token else 0
+    has_still = drop_still_token and still_count > 0 and source_video.shape[2] > 2
 
-    preserved_frames, video_steps = _snap_context_frames(
-        context_frames, usable_source_steps, int(target_video.shape[2])
+    use_reencoded_video = (
+        vae is not None
+        and isinstance(source_frames, torch.Tensor)
+        and source_frames.ndim == 4
+        and int(source_frames.shape[0]) >= 1
     )
 
-    # Compute exact audio tokens matching the preserved frames and dropped final video token
+    if use_reencoded_video:
+        avail_frames = int(source_frames.shape[0])
+        target_h = int(target_video.shape[3]) * 16
+        target_w = int(target_video.shape[4]) * 16
+        valid_grids = sorted(MAGI2_CONTEXT_LENGTHS, reverse=True)
+        cap_frames = min(int(context_frames), avail_frames)
+        req_grid = next((g for g in valid_grids if g <= cap_frames), 1)
+        preserved_frames, video_steps = _snap_context_frames(
+            req_grid, latent_steps_for_frames(avail_frames), int(target_video.shape[2])
+        )
+        tail_rgb = source_frames[avail_frames - preserved_frames:, :, :, :3]
+        if int(tail_rgb.shape[1]) != target_h or int(tail_rgb.shape[2]) != target_w:
+            tail_rgb = (
+                torch.nn.functional.interpolate(
+                    tail_rgb.permute(0, 3, 1, 2).float(),
+                    size=(target_h, target_w),
+                    mode="bilinear",
+                    align_corners=False,
+                )
+                .permute(0, 2, 3, 1)
+                .to(dtype=source_frames.dtype)
+            )
+        enc_video = vae.encode(tail_rgb)
+        if enc_video.ndim != 5 or enc_video.shape[1] != VIDEO_CHANNELS or int(enc_video.shape[2]) != video_steps:
+            raise ValueError(
+                f"Expected Wan 2.2 48-channel encoded prefix [1, {VIDEO_CHANNELS}, {video_steps}, ...]; "
+                f"got {tuple(enc_video.shape)}."
+            )
+        prefix_video = enc_video
+        # Decoded `source_frames` already had `still_count` (2) frozen frames dropped by MAGI2HomeDecode,
+        # so trim only those `still_count` frames from the raw audio latent tail to stay frame-accurate.
+        dropped_raw_frames = (still_count + (1 if abs(fps - 25.0) < 1e-3 else 0)) if has_still else 0
+        still_video_tokens = 0
+        pre_still_trim = 0
+    else:
+        still_video_tokens = 1 if has_still else 0
+        usable_source_steps = int(source_video.shape[2]) - still_video_tokens
+        preserved_frames, video_steps = _snap_context_frames(
+            context_frames, usable_source_steps, int(target_video.shape[2])
+        )
+        v_end = int(source_video.shape[2]) - still_video_tokens
+        v_start = v_end - video_steps
+        prefix_video = source_video[:, :, v_start:v_end]
+        dropped_raw_frames = (4 + (1 if abs(fps - 25.0) < 1e-3 else 0)) if has_still else 0
+        pre_still_trim = max(0, dropped_raw_frames - still_count) if has_still else 0
+
     audio_steps = max(1, int(round((preserved_frames / fps) * SOUND_HZ)))
-    dropped_raw_frames = (4 + (1 if abs(fps - 25.0) < 1e-3 else 0)) if has_still else 0
     still_audio_tokens = int(round((dropped_raw_frames / fps) * SOUND_HZ)) if has_still else 0
     usable_audio_steps = int(source_audio.shape[2]) - still_audio_tokens
 
@@ -226,14 +273,12 @@ def apply_masked_av_continuation(
             f"than requested context ({audio_steps} tokens)."
         )
 
-    v_end = int(source_video.shape[2]) - still_video_tokens
-    v_start = v_end - video_steps
     a_end = int(source_audio.shape[2]) - still_audio_tokens
     a_start = a_end - audio_steps
 
     out_video = target_video.clone()
     out_audio = target_audio.clone()
-    out_video[:, :, :video_steps] = source_video[:, :, v_start:v_end].to(
+    out_video[:, :, :video_steps] = prefix_video.to(
         device=out_video.device, dtype=out_video.dtype
     )
     out_audio[:, :, :audio_steps] = source_audio[:, :, a_start:a_end].to(
@@ -263,11 +308,10 @@ def apply_masked_av_continuation(
     result = dict(target_latent)
     result["samples"] = comfy.nested_tensor.NestedTensor([out_video, out_audio])
     result["noise_mask"] = comfy.nested_tensor.NestedTensor([video_mask, audio_mask])
-    # How many pre-still active frames in the predecessor were skipped by dropping token -1
-    pre_still_trim = max(0, dropped_raw_frames - int(source_latent.get("magi2_still", STILL_FRAMES))) if has_still else 0
     _LOG.info(
-        "Simple MAGI-2 masked AV continuation: %d frames (%d video tokens, %d audio tokens), "
-        "skipped %d still token(s), feather=%d.",
-        preserved_frames, video_steps, audio_steps, still_video_tokens, int(audio_feather_ticks),
+        "Simple MAGI-2 masked AV continuation (%s): %d frames (%d video tokens, %d audio tokens), "
+        "dropped_audio_tail_frames=%d, feather=%d.",
+        "vae-reencoded t=0" if use_reencoded_video else "raw-latent",
+        preserved_frames, video_steps, audio_steps, dropped_raw_frames, int(audio_feather_ticks),
     )
     return result, preserved_frames, pre_still_trim

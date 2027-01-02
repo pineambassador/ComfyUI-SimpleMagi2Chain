@@ -256,12 +256,11 @@ class SimpleMagi2ChainPlan(_chain.Magi2ChainPlan):
 
         context_frames, context_type = self._resolve_context(context_frames, context_type, director_mode)
         audio_context = self._audio_context_value(context_frames, context_type, audio_context_frames)
-        masked_context = context_type in ("masked_av", "composed_av")
         fps_val = float(fps)
-        # Dropping the final latent video token (4 raw frames, or 5 at 25fps) skips STILL=2 frozen frames
-        # plus 2 (or 3 at 25fps) pre-still frames; trimming those pre-still frames makes every seam exact!
-        pre_still_trim = (3 if abs(fps_val - 25.0) < 1e-3 else 2) if masked_context else 0
-
+        # Only raw-latent composed_av drops the entire final video latent token (skipping 2 or 3 active
+        # pre-still frames alongside STILL=2). Hybrid masked_av re-encodes delivered RGB tail frames from t=0,
+        # matching `video` mode with zero pre-still frame loss.
+        pre_still_trim = (3 if abs(fps_val - 25.0) < 1e-3 else 2) if context_type == "composed_av" else 0
         if context_frames == "cut":
             planned_context = 1
             anchor_mode = "before"
@@ -506,9 +505,16 @@ class SimpleMagi2ChainContext(_chain.Magi2ChainContext):
                 previous_latent = compose_previous_av_context(
                     previous_latent, prev_head, memory, context_frames=req_frames
                 )
+            reencode_frames = state.get("previous_frames") if context_type == "masked_av" else None
             masked_latent, head_trim, _ = apply_masked_av_continuation(
-                latent, previous_latent, context_frames=req_frames,
-                fps=fps, audio_feather_ticks=audio_feather_ticks, drop_still_token=True,
+                latent,
+                previous_latent,
+                context_frames=req_frames,
+                fps=fps,
+                audio_feather_ticks=audio_feather_ticks,
+                drop_still_token=True,
+                vae=vae if reencode_frames is not None else None,
+                source_frames=reencode_frames,
             )
             if keystone:
                 masked_latent = self._lock_keystone(masked_latent, state)

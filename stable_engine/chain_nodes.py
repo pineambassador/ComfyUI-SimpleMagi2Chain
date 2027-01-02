@@ -2079,13 +2079,29 @@ class Magi2ChainLoopEnd:
             return self._recurse(flow, retry_state, dynprompt, unique_id)
 
         context_length = int(plan["compatibility"]["context_length"])
+        prev_latent = _compact_latent(sampled_latent)
+        shot = plan["shots"][index - 1]
+        lead = int(prev_latent.get("magi2_lead", 0))
+        external_first = index == 1 and bool(state.get("external_context"))
+        if index > 1 or external_first:
+            planned_trim = max(0, int(shot["raw_frames"]) - int(shot["delivered_frames"]))
+            pre_still = int(plan["compatibility"].get("pre_still_trim", 0))
+            head_trim = max(0, planned_trim - pre_still)
+        else:
+            head_trim = 0
+        raw_v_frames = 1 + 4 * (int(prev_latent["samples"][0].shape[2]) - 1)
+        raw_end_frame = min(raw_v_frames, lead + head_trim + int(images.shape[0]))
+        prev_latent["raw_end_frame"] = raw_end_frame
+        if "magi2_still" not in prev_latent:
+            prev_latent["magi2_still"] = max(0, raw_v_frames - raw_end_frame)
+
         next_state = {
             "plan": plan,
             "index": index + 1,
             "range_start": int(state.get("range_start", 1)),
             "end_clip": int(state.get("end_clip", len(plan["shots"]))),
             "previous_frames": _tensor_cpu_clone(images[-context_length:]),
-            "previous_latent": _compact_latent(sampled_latent),
+            "previous_latent": prev_latent,
             "keystone_latent": state.get("keystone_latent"),
             "segments": list(state.get("segments", [])) + [_public_segment(segment)],
             "resumed_from": state.get("resumed_from", 0),

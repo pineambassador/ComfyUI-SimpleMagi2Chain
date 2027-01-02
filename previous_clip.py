@@ -24,10 +24,16 @@ def load_continuation(clip_path):
         from safetensors import safe_open
         tensors = {}
         still = STILL_FRAMES
+        lead = 0
+        raw_end_frame = None
         with safe_open(path, framework="pt", device="cpu") as f:
             meta = f.metadata() or {}
             if "magi2_still" in meta:
                 still = int(meta["magi2_still"])
+            if "magi2_lead" in meta:
+                lead = int(meta["magi2_lead"])
+            if "raw_end_frame" in meta:
+                raw_end_frame = int(meta["raw_end_frame"])
             for k in f.keys():
                 tensors[k] = f.get_tensor(k)
     except Exception as error:
@@ -35,7 +41,14 @@ def load_continuation(clip_path):
         return None
     if "video" not in tensors or "audio" not in tensors:
         return None
-    exact = {"previous_latent": {"samples": [tensors["video"], tensors["audio"]], "magi2_still": still}}
+    prev_latent = {
+        "samples": [tensors["video"], tensors["audio"]],
+        "magi2_still": still,
+        "magi2_lead": lead,
+    }
+    if raw_end_frame is not None:
+        prev_latent["raw_end_frame"] = raw_end_frame
+    exact = {"previous_latent": prev_latent}
     exact["keystone_latent"] = (
         tensors["keystone_video"] if "keystone_video" in tensors else tensors["video"][:, :, 0:1]
     )
